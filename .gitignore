@@ -13,3 +13,6 @@ dist/
 
 # pnpm store
 .pnpm-store/
+
+# playwright-cli 会话产物
+.playwright-cli/
