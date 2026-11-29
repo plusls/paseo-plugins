@@ -2,8 +2,9 @@
 # `& ([scriptblock]::Create((irm <raw-url>))) status` 这样把动作作为参数传入。
 # 只负责下载 helper、寻找 Paseo 或 Node、把动作交给 client-helper.cjs；
 # start/status/stop/restart 的逻辑都在 helper 里，这个脚本不解析 ready、不调用 health、不结束进程。
-# Windows 上 start/restart 用 Start-Process 在后台启动，stdout/stderr 写到
-# <PASEO_HOME>\client-helper\helper-<时间>.out.log 和 .err.log；status/stop 仍在前台执行。
+# start/restart 在前台执行 helper 的 background 动作，由 helper 自己拉起脱离控制台的子进程，
+# stdout/stderr 写到 <PASEO_HOME>\client-helper\helper-<时间>.out.log 和 .err.log；
+# 这样关闭 PowerShell 不会结束 helper。restart 先执行 stop，再执行 background；status/stop 仍在前台执行。
 # 字符串字面量必须保持 ASCII：Windows PowerShell 5.1 会把无 BOM 的 UTF-8 脚本按 ANSI 读取，
 # 中文全角标点会破坏引号解析。中文只放在注释里。
 
@@ -80,20 +81,15 @@ $helperAction = if ($args.Count -ge 1) {
     throw "Paseo.exe was not found and node is not installed. Set `$env:PASEO_EXE = 'C:\full\path\Paseo.exe' and retry."
   }
 
-  Write-Host "helper: $helperPath"
-  Write-Host "action: $helperAction"
-  $background = $helperAction -eq "start" -or $helperAction -eq "restart"
-  if ($background) {
-    $stamp = Get-Date -Format "yyyyMMdd-HHmmss-fff"
-    $helperOut = Join-Path $helperDir "helper-$stamp.out.log"
-    $helperErr = Join-Path $helperDir "helper-$stamp.err.log"
-    $helperArgs = @("`"$helperPath`"", $helperAction)
+  # 统一调用入口：有 Paseo 时用 Electron 的 node 模式运行 helper，否则用系统 node。
+  function Invoke-Helper {
+    param([string]$Action)
     if ($paseoExe) {
       Write-Host "Paseo: $paseoExe"
       $previousElectronRunAsNode = $env:ELECTRON_RUN_AS_NODE
       $env:ELECTRON_RUN_AS_NODE = "1"
       try {
-        $process = Start-Process -FilePath $paseoExe -ArgumentList $helperArgs -WindowStyle Hidden -RedirectStandardOutput $helperOut -RedirectStandardError $helperErr -PassThru
+        & $paseoExe $helperPath $Action
       } finally {
         # $env: 是进程级的，不加 finally 会留在用户的 PowerShell 会话里。
         if ($null -eq $previousElectronRunAsNode) {
@@ -104,37 +100,29 @@ $helperAction = if ($args.Count -ge 1) {
       }
     } else {
       Write-Host "Node: $nodeExe"
-      $process = Start-Process -FilePath $nodeExe -ArgumentList $helperArgs -WindowStyle Hidden -RedirectStandardOutput $helperOut -RedirectStandardError $helperErr -PassThru
+      & $nodeExe $helperPath $Action
     }
-    Start-Sleep -Milliseconds 500
-    if ($process.HasExited) {
-      Write-Warning "client-helper exited immediately with code $($process.ExitCode)"
-    } else {
-      Write-Host "helper started in background: PID $($process.Id)"
-    }
-    Write-Host "stdout: $helperOut"
-    Write-Host "stderr: $helperErr"
-    Write-Host "Use the same script with 'status' or 'stop' to manage it."
-    return
   }
-  if ($paseoExe) {
-    Write-Host "Paseo: $paseoExe"
-    $previousElectronRunAsNode = $env:ELECTRON_RUN_AS_NODE
-    $env:ELECTRON_RUN_AS_NODE = "1"
-    try {
-      & $paseoExe $helperPath $helperAction
-    } finally {
-      # $env: 是进程级的，不加 finally 会留在用户的 PowerShell 会话里。
-      if ($null -eq $previousElectronRunAsNode) {
-        Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
-      } else {
-        $env:ELECTRON_RUN_AS_NODE = $previousElectronRunAsNode
-      }
+
+  Write-Host "helper: $helperPath"
+  Write-Host "action: $helperAction"
+
+  if ($helperAction -eq "restart") {
+    # stop 失败不阻止重新启动，例如旧实例的 ready.json 已经损坏。
+    Invoke-Helper "stop"
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+      Write-Warning "stop failed with code $LASTEXITCODE; continuing with background start"
     }
+  }
+
+  if ($helperAction -eq "start" -or $helperAction -eq "restart") {
+    # 由 helper 自己创建脱离控制台的子进程；这里必须前台等待 background 返回，
+    # 不能再用 Start-Process，否则关闭 PowerShell 时 helper 会一起退出。
+    Invoke-Helper "background"
   } else {
-    Write-Host "Node: $nodeExe"
-    & $nodeExe $helperPath $helperAction
+    Invoke-Helper $helperAction
   }
+
   if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
     Write-Warning "client-helper exited with code $LASTEXITCODE"
   }

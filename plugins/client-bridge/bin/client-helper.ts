@@ -1,11 +1,13 @@
 // Paseo client helper：在桌面客户端所在机器上运行，把 daemon 的 tunnel 请求
 // 连接到本机的 tcp/pipe/unix 目标（本轮用于 ssh-agent），并管理自己的
-// start/status/stop/restart 生命周期。只监听 127.0.0.1，使用 ready.json 里的
-// 随机 token 鉴权；不执行命令，不提供关闭接口。
+// start/status/stop/restart 生命周期；background 动作供启动脚本拉起脱离控制台的
+// start 子进程。只监听 127.0.0.1，使用 ready.json 里的随机 token 鉴权；
+// 不执行命令，不提供关闭接口。
 //
 // 本文件用 tsconfig.helper.json 编译成 CommonJS 并改名为 client-helper.cjs。
 // 平台启动脚本只负责下载和运行 client-helper.cjs，不重复这里的逻辑。
 
+import { spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -23,6 +25,10 @@ const ACK_TIMEOUT_MS = 2_000;
 const HEALTH_TIMEOUT_MS = 1_500;
 const STOP_TIMEOUT_MS = 5_000;
 const KILL_TIMEOUT_MS = 2_000;
+// background 只负责拉起子进程并确认它在跑；启动本身失败时子进程会很快退出，
+// 所以 10 秒足够覆盖正常启动，又不至于让脚本卡太久。
+const BACKGROUND_WAIT_MS = 10_000;
+const BACKGROUND_POLL_MS = 150;
 const TOKEN_BYTES = 32;
 const HELPER_ID_BYTES = 16;
 // helper 确认 ack 和目标都还活着之后写给 daemon 的 1 字节；daemon 收到它才认为握手完成。
@@ -59,7 +65,7 @@ interface HelperPaths {
   readyFile: string;
 }
 
-type Action = "start" | "status" | "stop" | "restart";
+type Action = "start" | "status" | "stop" | "restart" | "background";
 
 // 进程退出时集中销毁；HTTP 连接和 tunnel 两端都登记在这里。
 const openSockets = new Set<net.Socket>();
@@ -719,7 +725,13 @@ function removeReadyFile(file: string, pid: number): void {
 function resolveAction(argv: string[]): Action {
   const raw = argv[2] ?? "start";
   const action = raw.trim();
-  if (action === "start" || action === "status" || action === "stop" || action === "restart") {
+  if (
+    action === "start" ||
+    action === "status" ||
+    action === "stop" ||
+    action === "restart" ||
+    action === "background"
+  ) {
     return action;
   }
   throw new Error(`未知动作：${raw}。可用动作：start、status、stop、restart`);
@@ -742,7 +754,7 @@ async function showStatus(paths: HelperPaths): Promise<void> {
   if (!health) {
     console.log(
       alive
-        ? "  /health 无响应。stop 只会清理 ready.json，不会结束进程；请回到 helper 窗口按 Ctrl+C，或手动结束该进程。"
+        ? "  /health 无响应。stop 只会清理 ready.json，不会结束进程；请手动结束该进程。"
         : "  ready.json 是残留记录，可以运行 start 或 stop 清理。",
     );
   }
@@ -785,6 +797,88 @@ async function stopHelper(paths: HelperPaths): Promise<void> {
   // 因此无论哪种平台都由 stop 负责清掉残留的 ready.json。
   removeReadyFile(paths.readyFile, ready.pid);
   console.log(`[client-helper] 已停止：pid ${health.pid}`);
+}
+
+/** 日志文件名只用数字、字母和短横线；Windows 文件名不允许冒号，其他平台保持同一格式。 */
+function backgroundLogPaths(paths: HelperPaths): { outFile: string; errFile: string } {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  return {
+    outFile: path.join(paths.helperHome, `helper-${stamp}.out.log`),
+    errFile: path.join(paths.helperHome, `helper-${stamp}.err.log`),
+  };
+}
+
+/**
+ * background 动作：拉起脱离当前控制台的 start 子进程，确认它就绪后立即返回。
+ * Windows 上关闭 PowerShell 会向前台子进程发送控制台关闭事件，Start-Process
+ * 重定向的进程依然会因此退出；detached 子进程不依附当前控制台，才能继续运行。
+ */
+async function startHelperInBackground(paths: HelperPaths): Promise<void> {
+  ensurePrivateDir(paths.helperHome);
+
+  const existing = readReadyFile(paths.readyFile);
+  if (existing && (await checkHealth(existing))) {
+    console.log(
+      `[client-helper] already running：pid ${existing.pid}，端口 ${existing.port}，版本 ${existing.version}`,
+    );
+    return;
+  }
+
+  const { outFile, errFile } = backgroundLogPaths(paths);
+  const outFd = fs.openSync(outFile, "a", 0o600);
+  const errFd = fs.openSync(errFile, "a", 0o600);
+  const child = spawn(process.execPath, [__filename, "start"], {
+    cwd: paths.helperHome,
+    detached: true,
+    windowsHide: true,
+    stdio: ["ignore", outFd, errFd],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLIENT_HELPER_BACKGROUND: "1" },
+  });
+  // 子进程已经继承了日志 fd；父进程关掉自己的副本，等待期间不再占着句柄。
+  fs.closeSync(outFd);
+  fs.closeSync(errFd);
+
+  // spawn 失败通过异步 error 事件上报，这里只记录，循环里统一处理。
+  const spawnErrors: Error[] = [];
+  child.once("error", (error) => spawnErrors.push(error));
+
+  const deadline = Date.now() + BACKGROUND_WAIT_MS;
+  try {
+    for (;;) {
+      if (spawnErrors.length > 0) {
+        console.error(`[client-helper] 无法启动后台 helper：${errorMessage(spawnErrors[0])}`);
+        console.error(`  stderr：${errFile}`);
+        process.exitCode = 1;
+        return;
+      }
+      const remaining = deadline - Date.now();
+      const ready = remaining > 0 ? readReadyFile(paths.readyFile) : null;
+      if (ready && (await checkHealth(ready, Math.min(HEALTH_TIMEOUT_MS, remaining)))) {
+        console.log(`[client-helper] 已在后台启动：pid ${ready.pid}，端口 ${ready.port}`);
+        console.log(`  stdout：${outFile}`);
+        console.log(`  stderr：${errFile}`);
+        return;
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        const detail =
+          child.exitCode !== null ? `退出码 ${child.exitCode}` : `终止信号 ${child.signalCode}`;
+        console.error(`[client-helper] 后台 helper 提前退出：${detail}`);
+        console.error(`  stderr：${errFile}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (Date.now() >= deadline) {
+        console.log("[client-helper] helper 仍在后台启动，稍后用 status 查看");
+        console.log(`  stdout：${outFile}`);
+        console.log(`  stderr：${errFile}`);
+        return;
+      }
+      await delay(BACKGROUND_POLL_MS);
+    }
+  } finally {
+    // 父进程不再等待子进程；它已经脱离控制台，启动脚本退出后仍会继续运行。
+    child.unref();
+  }
 }
 
 function sendJson(
@@ -1122,7 +1216,11 @@ async function startHelper(paths: HelperPaths): Promise<void> {
     console.log(`[client-helper] Paseo home：${paths.paseoHome}`);
     console.log(`[client-helper] helper id：${helperId}`);
     console.log(`[client-helper] ssh-agent 目标：${labelTarget(sshAgentTarget)}`);
-    console.log("[client-helper] 按 Ctrl+C 停止");
+    if (process.env.CLIENT_HELPER_BACKGROUND === "1") {
+      console.log("[client-helper] 正在后台运行；用启动脚本的 stop 动作停止");
+    } else {
+      console.log("[client-helper] 按 Ctrl+C 停止");
+    }
   });
 
   const shutdown = (): void => {
@@ -1164,6 +1262,9 @@ async function main(): Promise<void> {
     case "restart":
       await stopHelper(paths);
       await startHelper(paths);
+      return;
+    case "background":
+      await startHelperInBackground(paths);
       return;
   }
 }

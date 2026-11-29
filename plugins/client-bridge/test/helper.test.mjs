@@ -5,6 +5,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   statSync,
   symlinkSync,
@@ -51,6 +52,25 @@ function closeServer(server) {
 
 function readJson(file) {
   return JSON.parse(readFileSync(file, "utf8"));
+}
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  // 已经退出但还没被父进程回收的进程也算不存活，不要让它拖住清理断言。
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closing = stat.lastIndexOf(")");
+      if (closing !== -1 && stat[closing + 2] === "Z") return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -255,6 +275,102 @@ test("status、already running 和 stop", { timeout: 30000 }, async (t) => {
   const afterStop = runHelper(home, "status");
   assert.equal(afterStop.status, 0);
   assert.match(afterStop.stdout, /stopped/);
+});
+
+test("background 启动脱离控制台的 helper，日志可查且发起进程退出后仍存活", { timeout: 30000 }, async (t) => {
+  const home = await makeTempHome();
+  const helperDir = path.join(home, "client-helper");
+  let helperPid = null;
+  let launcher = null;
+  // 无论断言在哪一步失败，都要先停掉 detached helper，再删除临时目录。
+  t.after(async () => {
+    // background 最多 10 秒返回；等它退出后再清理，避免漏掉仍在启动的 helper。
+    if (launcher && launcher.child.exitCode === null && launcher.child.signalCode === null) {
+      try {
+        await waitFor(
+          () => launcher.child.exitCode !== null || launcher.child.signalCode !== null,
+          { timeout: 12000 },
+        );
+      } catch {
+        launcher.child.kill("SIGKILL");
+      }
+    }
+    if (helperPid === null) {
+      try {
+        helperPid = readJson(readyPath(home)).pid;
+      } catch {
+        // 没有 ready.json 说明还没有 helper 被拉起
+      }
+    }
+    runHelper(home, "stop");
+    if (helperPid !== null && isProcessAlive(helperPid)) {
+      try {
+        process.kill(helperPid, "SIGKILL");
+      } catch {
+        // 进程在检查和发信号之间退出了
+      }
+    }
+    await removeDir(home);
+  });
+
+  launcher = startHelperProcess(home, "background");
+  const exitCode = await new Promise((resolve) => {
+    launcher.child.once("close", (code) => resolve(code));
+  });
+  assert.equal(exitCode, 0, launcher.text());
+  assert.match(launcher.text(), /已在后台启动：pid \d+，端口 \d+/);
+  assert.match(launcher.text(), /stdout：/);
+  assert.match(launcher.text(), /stderr：/);
+
+  const ready = await waitForReady(home);
+  helperPid = ready.pid;
+  assert.notEqual(ready.pid, launcher.child.pid, "helper 不能是发起 background 的父进程");
+  assert.equal(isProcessAlive(ready.pid), true, "发起进程退出后 helper 仍应存活");
+
+  const logNames = readdirSync(helperDir);
+  const outLogName = logNames.find((name) => /^helper-.+\.out\.log$/.test(name));
+  const errLogName = logNames.find((name) => /^helper-.+\.err\.log$/.test(name));
+  assert.ok(outLogName, `缺少 out.log：${logNames.join(", ")}`);
+  assert.ok(errLogName, `缺少 err.log：${logNames.join(", ")}`);
+  const outLog = readFileSync(path.join(helperDir, outLogName), "utf8");
+  assert.match(outLog, /已就绪/);
+  assert.match(outLog, /启动脚本的 stop/);
+  assert.ok(!outLog.includes(ready.token), "后台日志不能包含 token");
+
+  // 已有健康 helper 时 background 直接返回，不再创建新的日志和进程。
+  const again = runHelper(home, "background");
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /already running/);
+  assert.equal(readJson(readyPath(home)).pid, ready.pid);
+  assert.equal(
+    readdirSync(helperDir).filter((name) => /\.(out|err)\.log$/.test(name)).length,
+    2,
+    "already running 时不能新建日志文件",
+  );
+
+  const stopped = runHelper(home, "stop");
+  assert.equal(stopped.status, 0);
+  assert.match(stopped.stdout, /已停止/);
+  await waitFor(() => !isProcessAlive(ready.pid), { message: "stop 后 helper 没有退出" });
+  assert.equal(existsSync(readyPath(home)), false);
+});
+
+test("background 在子进程提前退出时报告退出码和 stderr 日志", { timeout: 30000 }, async (t) => {
+  const home = await makeTempHome();
+  const helperDir = path.join(home, "client-helper");
+  mkdirSync(helperDir, { recursive: true });
+  // ready 是普通文件而不是目录：子进程创建 ready 目录时会立即失败并退出。
+  writeFileSync(path.join(helperDir, "ready"), "");
+  t.after(() => removeDir(home));
+
+  const result = runHelper(home, "background");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /提前退出：退出码 1/);
+  assert.match(result.stderr, /stderr：/);
+
+  const errLogName = readdirSync(helperDir).find((name) => /^helper-.+\.err\.log$/.test(name));
+  assert.ok(errLogName, "缺少 err.log");
+  assert.match(readFileSync(path.join(helperDir, errLogName), "utf8"), /执行失败/);
 });
 
 test("restart 用新进程替换旧 helper", { timeout: 30000 }, async (t) => {
