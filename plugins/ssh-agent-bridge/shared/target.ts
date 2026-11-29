@@ -15,6 +15,29 @@ export const clientTargetSchema = z.discriminatedUnion("kind", [
 
 export type ClientTarget = z.infer<typeof clientTargetSchema>;
 
+export type SshAgentPlatform = "win32" | "darwin" | "linux";
+
+export function targetLabel(target: ClientTarget): string {
+  switch (target.kind) {
+    case "tcp":
+      return `tcp://${target.host}:${target.port}`;
+    case "pipe":
+    case "unix":
+      return target.path;
+  }
+}
+
+/**
+ * 设置页只接受路径输入：Windows 上以 \\.\pipe\ 开头的按命名管道，其余按 Unix socket；
+ * 其他平台一律按 Unix socket。设置页不提供 TCP 目标。
+ */
+export function parseSshAgentPath(path: string, platform: SshAgentPlatform | null): ClientTarget {
+  if (platform === "win32" && path.startsWith("\\\\.\\pipe\\")) {
+    return { kind: "pipe", path };
+  }
+  return { kind: "unix", path };
+}
+
 // helper 的 ready.json 由 client-bridge 的 helper 写入；适配器读取 ssh-agent 目标和
 // helperId。helperId 与 client-bridge 订阅使用的 clientId 相同，server 用它把
 // 目标上报方和 tunnel 执行方绑定到同一个 helper。
@@ -26,9 +49,11 @@ export const helperSshAgentReadySchema = z.object({
 
 export type HelperSshAgentReady = z.infer<typeof helperSshAgentReadySchema>;
 
+// target 允许为 null：helper 没有发现可用 agent 时客户端仍然订阅，daemon 侧可能用
+// 设置里的覆盖值替换它。只有 helper 本身不可用时客户端才释放订阅。
 export const sshAgentTargetInputSchema = z.object({
   clientId: z.string().min(1),
-  target: clientTargetSchema,
+  target: clientTargetSchema.nullable(),
 });
 
 export const sshAgentTargetSubscription = defineSubscription({

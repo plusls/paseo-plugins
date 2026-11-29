@@ -12,8 +12,9 @@ export interface SshAgentTargetEnvironment {
 }
 
 /**
- * 把桌面客户端读到的 ssh-agent 目标订阅到 daemon。helper 未运行或没有目标时释放订阅，
- * 让适配器回退到 daemon 本机的 SSH_AUTH_SOCK。
+ * 把桌面客户端读到的 ssh-agent 目标订阅到 daemon。只要读到 helperId 就订阅，target 为 null
+ * 也订阅，因为 daemon 可能用设置里的覆盖值替换它；只有 helper 未运行或读不到 ready 时才
+ * 释放订阅，让适配器回退到 daemon 本机的 SSH_AUTH_SOCK。
  */
 export function startSshAgentTarget(
   client: PluginClientContext,
@@ -43,7 +44,10 @@ export function startSshAgentTarget(
     }
   }
 
-  async function ensureSubscription(helperId: string, target: ClientTarget): Promise<void> {
+  async function ensureSubscription(
+    helperId: string,
+    target: ClientTarget | null,
+  ): Promise<void> {
     // helperId 相同、目标相同就不重新订阅；helper 重启后 ID 不变，只有目标变化才换订阅。
     const key = `${helperId}|${JSON.stringify(target)}`;
     if (subscription?.key === key && subscription.live) return;
@@ -102,7 +106,7 @@ export function startSshAgentTarget(
       return;
     }
     const info = await env.readTarget();
-    if (!info || !info.target) {
+    if (!info) {
       releaseSubscription();
       return;
     }

@@ -15,7 +15,9 @@
   },
   "include": [
     "shared/target.ts",
+    "shared/settings.ts",
     "server/adapter.ts",
+    "server/hook-env.ts",
     "server/link-client.ts",
     "server/local-socket.ts",
     "server/paseo-home.ts",

@@ -10,13 +10,17 @@ function active(clientId, target) {
   return { clientId, target };
 }
 
-function createHarness() {
+function createHarness(initialOverrides = {}) {
   const handlers = new Map();
-  const tracker = createSshAgentTargetTracker({
-    handle(definition, handler) {
-      handlers.set(definition.name, handler);
+  let overrides = initialOverrides;
+  const tracker = createSshAgentTargetTracker(
+    {
+      handle(definition, handler) {
+        handlers.set(definition.name, handler);
+      },
     },
-  });
+    () => overrides,
+  );
   const events = [];
   function subscribe(clientId, target) {
     const controller = new AbortController();
@@ -32,7 +36,14 @@ function createHarness() {
     );
     return controller;
   }
-  return { tracker, events, subscribe };
+  return {
+    tracker,
+    events,
+    subscribe,
+    setOverrides(next) {
+      overrides = next;
+    },
+  };
 }
 
 test("最新订阅的 client 决定活跃目标，断开后回退", { timeout: 15000 }, () => {
@@ -63,6 +74,39 @@ test("同一 client 重新订阅后，旧订阅的 abort 不影响新目标", { 
 
   newSubscription.abort();
   assert.equal(tracker.activeTarget(), null);
+  tracker.close();
+});
+
+test("override 替换自动目标，null 表示自动，更新立即生效", { timeout: 15000 }, () => {
+  const { tracker, subscribe, setOverrides } = createHarness({ c1: TARGET_B });
+  subscribe("c1", TARGET_A);
+  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_B));
+
+  setOverrides({ c1: null });
+  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_A));
+
+  // helper 没有上报目标，覆盖也是自动时没有有效目标，适配器回退本机。
+  subscribe("c1", null);
+  assert.equal(tracker.activeTarget(), null);
+
+  setOverrides({ c1: TARGET_C });
+  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_C));
+  tracker.close();
+});
+
+test("override 只影响对应的 clientId", { timeout: 15000 }, () => {
+  const { tracker, subscribe } = createHarness({ c1: TARGET_B });
+  subscribe("c1", TARGET_A);
+  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_B));
+
+  subscribe("c2", TARGET_C);
+  assert.deepEqual(tracker.activeTarget(), active("c2", TARGET_C));
+
+  const third = subscribe("c3", null);
+  assert.equal(tracker.activeTarget(), null);
+
+  third.abort();
+  assert.deepEqual(tracker.activeTarget(), active("c2", TARGET_C));
   tracker.close();
 });
 

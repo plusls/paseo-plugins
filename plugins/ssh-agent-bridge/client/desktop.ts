@@ -2,6 +2,7 @@ import { Platform } from "react-native";
 import {
   helperSshAgentReadySchema,
   type ClientTarget,
+  type SshAgentPlatform,
 } from "../shared/target";
 
 /**
@@ -33,6 +34,12 @@ function bridge(): PaseoDesktopBridge | null {
 
 export function desktopBridgeAvailable(): boolean {
   return bridge() !== null;
+}
+
+/** 桌面桥所在的真实 OS；网页客户端或桥没有上报平台时返回 null。 */
+export function desktopBridgePlatform(): SshAgentPlatform | null {
+  const platform = bridge()?.platform;
+  return platform === "win32" || platform === "darwin" || platform === "linux" ? platform : null;
 }
 
 function decodeBase64Utf8(base64: string): string {

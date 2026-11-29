@@ -31,6 +31,7 @@ function createFakeClient() {
 function createEnv(overrides = {}) {
   const settings = {
     desktop: true,
+    present: true,
     helperId: "helper-a",
     target: TARGET_A,
     pollMs: 20,
@@ -40,9 +41,9 @@ function createEnv(overrides = {}) {
     env: {
       desktopAvailable: () => settings.desktop,
       readTarget: async () =>
-        settings.target === null
-          ? null
-          : { helperId: settings.helperId, target: settings.target },
+        settings.present
+          ? { helperId: settings.helperId, target: settings.target }
+          : null,
       pollMs: settings.pollMs,
     },
     settings,
@@ -65,9 +66,20 @@ test("有目标时订阅，停止时释放", { timeout: 15000 }, async (t) => {
   assert.equal(record.released, true);
 });
 
-test("没有目标时不订阅", { timeout: 15000 }, async (t) => {
+test("helper 存在但目标为 null 时仍然订阅", { timeout: 15000 }, async (t) => {
   const fake = createFakeClient();
   const { env } = createEnv({ target: null });
+  const stop = startSshAgentTarget(fake.context, env);
+  t.after(stop);
+
+  await waitFor(() => fake.subscribes.length === 1, { message: "没有建立订阅" });
+  assert.equal(fake.subscribes[0].input.clientId, "helper-a");
+  assert.equal(fake.subscribes[0].input.target, null);
+});
+
+test("读不到 helper ready 时不订阅", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env } = createEnv({ present: false });
   const stop = startSshAgentTarget(fake.context, env);
   t.after(stop);
 
@@ -119,7 +131,22 @@ test("helperId 变化但目标相同时重新订阅", { timeout: 15000 }, async 
   assert.equal(first.released, true);
 });
 
-test("目标消失后释放订阅", { timeout: 15000 }, async (t) => {
+test("目标变成 null 时重新订阅空目标", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env, settings } = createEnv();
+  const stop = startSshAgentTarget(fake.context, env);
+  t.after(stop);
+
+  await waitFor(() => fake.subscribes.length === 1, { message: "没有建立订阅" });
+  const first = fake.subscribes[0];
+  settings.target = null;
+
+  await waitFor(() => fake.subscribes.length === 2, { message: "目标变成 null 后没有重新订阅" });
+  assert.equal(fake.subscribes[1].input.target, null);
+  assert.equal(first.released, true);
+});
+
+test("helper 消失后释放订阅", { timeout: 15000 }, async (t) => {
   const fake = createFakeClient();
   const { env, settings } = createEnv();
   const stop = startSshAgentTarget(fake.context, env);
@@ -127,9 +154,9 @@ test("目标消失后释放订阅", { timeout: 15000 }, async (t) => {
 
   await waitFor(() => fake.subscribes.length === 1, { message: "没有建立订阅" });
   const record = fake.subscribes[0];
-  settings.target = null;
+  settings.present = false;
 
-  await waitFor(() => record.released, { message: "目标消失后没有释放订阅" });
+  await waitFor(() => record.released, { message: "helper 消失后没有释放订阅" });
 });
 
 test("旧订阅的关闭回调不清掉新订阅", { timeout: 15000 }, async (t) => {
