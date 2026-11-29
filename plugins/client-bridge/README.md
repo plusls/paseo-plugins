@@ -9,7 +9,7 @@ ssh-agent 转发由独立的 [ssh-agent-bridge](../ssh-agent-bridge/README.md) �
 - **插件 server**：跑在 daemon 上，维护已注册的桌面客户端，按订阅顺序选出活跃 client。插件加载时启动两个 listener：
   - 一个常驻 TCP listener，监听 `127.0.0.1` 的随机端口，供 helper 回连并对接字节流；
   - 一个本机 link service，监听 Unix socket 或 Windows 命名管道，供其他 daemon 插件发起连接。
-- **插件 client**：跑在桌面客户端里，低频读取 helper 的 `ready.json`，调用 `/health` 确认可用后订阅到 daemon。收到 tunnel 事件后请求 helper 的 `/tunnel`，失败时通过 `client-link.fail` 回报。
+- **插件 client**：跑在桌面客户端里，低频读取 helper 的 `ready.json`，调用 `/health` 确认可用后订阅到 daemon。收到 tunnel 事件后读取该 host 的本地 host 代理 SOCKS5 端口，请求 helper 的 `/tunnel`，失败时通过 `client-link.fail` 回报。
 - **client helper**：跑在桌面客户端所在机器上，是一个独立的 `client-helper.cjs`。它监听 `127.0.0.1`，连接本机的 `tcp`、`pipe`、`unix` 目标，并和 daemon 的常驻 listener 对接待转发的字节流。helper 不执行命令，也没有关闭接口。
 
 ## 使用前提
@@ -17,7 +17,7 @@ ssh-agent 转发由独立的 [ssh-agent-bridge](../ssh-agent-bridge/README.md) �
 - Paseo 0.18.0 或更高版本
 - 桌面客户端所在机器能找到 Paseo 或 Node，用来运行 helper；daemon 不需要额外安装 Node
 - 桌面客户端所在的 Paseo home 与 helper 使用同一个 `PASEO_HOME`。默认都是 `~/.paseo`；设置了自定义 home 时，启动 helper 的终端也要设置相同的值
-- daemon 的 tunnel listener 只在 `127.0.0.1` 上监听，所以 helper 必须能直接访问 daemon 的 loopback：daemon 与客户端在同一台机器，或 WSL2 使用 mirrored 网络这类 localhost 互通的环境。远程 daemon 需要额外中继，当前未实现
+- daemon 的 tunnel listener 只在 `127.0.0.1` 上监听。daemon 与客户端在同一台机器，或 WSL2 使用 mirrored 网络这类 localhost 互通的环境，helper 直接连接即可。远程 daemon 需要 Paseo 桌面端已为该 host 初始化 host 代理：在该 host 的 workspace 里打开一次内置浏览器，桌面端会起一个本地 SOCKS5，helper 通过它回连 daemon 宿主的 loopback。host 代理未初始化时，远程 tunnel 会失败并提示先初始化
 
 ## 安装
 
@@ -158,7 +158,7 @@ link service 的 socket 目录要求是当前用户拥有的 0700 真实目录�
 1. helper 启动后监听 `127.0.0.1` 的随机端口，生成 32 字节随机 token，把端口、PID、token、启动时间和本机 ssh-agent 目标原子写入 `ready.json`。
 2. 桌面客户端插件低频读取 `ready.json`，用 token 调用 `/health`，成功后以 helper 的 `helperId` 作为 `clientId` 订阅 `client-link.tunnel`，成为 daemon 上的活跃 client。
 3. 插件加载时就在 `127.0.0.1` 上启动常驻 TCP listener。daemon 插件通过 link service 请求目标时，本插件为这次转发生成一次性 ticket 和 32 字节 ack，把 `{ requestId, target, requestedBy, port, ticket, ack }` 推给对应的 client。
-4. 桌面客户端把同一份信息 POST 到 helper 的 `/tunnel`。helper 先连接目标，再连接 daemon listener，写出 ticket；daemon 按 ticket 找到请求后写回 ack。
+4. 桌面客户端把同一份信息 POST 到 helper 的 `/tunnel`，并带上桌面端为该 host 维护的本地 SOCKS5 端口（如果存在）。helper 先连接目标，再连接 daemon：有 SOCKS5 端口时先连本机代理，用 `CONNECT 127.0.0.1:<port>` 让代理在 daemon 宿主侧打开 listener；没有时直接连 `127.0.0.1:<port>`。连接建立后写出 ticket，daemon 按 ticket 找到请求后写回 ack。
 5. helper 用 `timingSafeEqual` 校验 ack，确认对端确实是 daemon 且目标仍然存活后，向 daemon 写 1 字节确认。daemon 收到确认才把通道交给调用方，避免目标在握手窗口断开时调用方拿到一条已经失效的通道。校验失败或确认前断开都返回错误并清理；配对前有超时。
 
 `requestedBy` 只用于审计和面板展示，不参与权限判断。
@@ -174,13 +174,14 @@ Paseo 插件本身是可信的。helper 防的是其他 OS 用户、网页和误
 - helper 只连接可信插件给它的 raw target，不做路径白名单
 - link service 只接受本机同用户连接，请求体有大小限制，socket 目录拒绝符号链接
 
-接受的边界：同一用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service。token 不进入日志、审计事件或面板；面板只显示 helper 状态和最近的 tunnel 记录。
+接受的边界：同一用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service。token 不进入日志、审计事件或面板；面板只显示 helper 状态和最近的 tunnel 记录。helper 使用桌面端 host 代理的本地 SOCKS5 回连 daemon，该代理只接受与桌面应用同一用户的进程，因此 helper 必须和桌面应用运行在同一用户下。
 
 ## 面板
 
 安装插件后，在 Paseo 的 workspace 面板里打开 `Client Bridge`：
 
 - helper 是否就绪、端口、PID、版本、启动时间
+- 该 host 的本地 host 代理状态和 SOCKS5 端口；未初始化时可以打开一次内置浏览器完成初始化
 - link service 的 socket 路径
 - 当前活跃 client 和所有已注册 client
 - 最近的 tunnel 审计：`requestedBy`、目标、时间、结果和错误

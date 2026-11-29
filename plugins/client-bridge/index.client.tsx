@@ -5,15 +5,34 @@ import {
   desktopBridgePlatform,
   getDesktopProblem,
   readHelperReadyFile,
+  readHostProxySocksPort,
 } from "./client/desktop";
 import { ClientBridgePanel } from "./client/panel";
 
 export default function contribute(client: PluginClientContext) {
+  // 插件安装在自己的 host 上；hosts.list().self 就是本 daemon 的 serverId，
+  // 用它读取桌面端为该 host 维护的本地 SOCKS5。
+  let serverIdPromise: Promise<string | null> | null = null;
+  function readServerId(): Promise<string | null> {
+    serverIdPromise ??= client.paseo.hosts
+      .list()
+      .then((directory) => directory.self.serverId)
+      .catch(() => {
+        serverIdPromise = null;
+        return null;
+      });
+    return serverIdPromise;
+  }
+
   const stopBridge = startClientBridge(client, {
     desktopAvailable: desktopBridgeAvailable,
     platform: desktopBridgePlatform,
     readReady: readHelperReadyFile,
     getProblem: getDesktopProblem,
+    readSocksPort: async () => {
+      const serverId = await readServerId();
+      return serverId ? readHostProxySocksPort(serverId) : null;
+    },
     fetch: (input, init) => fetch(input, init),
   });
   const removePanel = client.addWorkspacePanel({

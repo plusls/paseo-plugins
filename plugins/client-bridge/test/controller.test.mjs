@@ -85,6 +85,7 @@ function createEnv(overrides = {}) {
     ready: makeReady(),
     health: null,
     tunnel: null,
+    socksPort: null,
     ...overrides,
   };
   const env = {
@@ -92,12 +93,13 @@ function createEnv(overrides = {}) {
     platform: () => settings.platform,
     readReady: async () => settings.ready,
     getProblem: () => null,
-    fetch: async (input) => {
+    readSocksPort: async () => settings.socksPort,
+    fetch: async (input, init) => {
       const url = String(input);
       if (url.endsWith("/health")) {
         return settings.health ? settings.health() : jsonResponse({ ok: true });
       }
-      return settings.tunnel ? settings.tunnel() : jsonResponse({ ok: true });
+      return settings.tunnel ? settings.tunnel(init) : jsonResponse({ ok: true });
     },
   };
   return { env, settings };
@@ -195,6 +197,34 @@ test("tunnel 返回 502 时保留订阅，403 时释放订阅", { timeout: 15000
   assert.match(fake.failures[1].message, /403/);
   await waitFor(() => record.released, { message: "403 后没有释放订阅" });
   assert.equal(getBridgeState().subscribed, false);
+});
+
+test("host 代理可用时每次 tunnel 都带上本地 SOCKS5 端口", { timeout: 15000 }, async (t) => {
+  const bodies = [];
+  const fake = createFakeClient();
+  const { env, settings } = createEnv({
+    tunnel: (init) => {
+      bodies.push(JSON.parse(init.body));
+      return jsonResponse({ ok: true });
+    },
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(() => getBridgeState().subscribed && fake.subscribes.length === 1, {
+    message: "没有建立订阅",
+  });
+  const record = fake.subscribes[0];
+
+  record.onEvent(tunnelEvent("request-direct"));
+  await waitFor(() => bodies.length === 1, { message: "helper 没有收到直连请求" });
+  assert.equal(bodies[0].socksPort, null);
+  assert.equal(bodies[0].port, 5555);
+
+  // host 代理可能在插件运行期间才初始化；每次 tunnel 都要重新读端口。
+  settings.socksPort = 41234;
+  record.onEvent(tunnelEvent("request-proxy"));
+  await waitFor(() => bodies.length === 2, { message: "helper 没有收到代理请求" });
+  assert.equal(bodies[1].socksPort, 41234);
 });
 
 test("旧订阅的关闭回调不清掉新订阅", { timeout: 15000 }, async (t) => {

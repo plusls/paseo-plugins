@@ -53,6 +53,56 @@ function readJson(file) {
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
+/**
+ * 最小的 SOCKS5 CONNECT 代理，返回它收到的目标列表。测试里用它模拟 Paseo 桌面端
+ * 为远程 host 起的本地代理；helper 应该通过它连到假 daemon 的 loopback。
+ */
+async function startSocks5Proxy(t) {
+  const connections = [];
+  const proxy = await startServer((socket) => {
+    let buffer = Buffer.alloc(0);
+    let stage = "greeting";
+    const connectUpstream = (request) => {
+      const host = `${request[4]}.${request[5]}.${request[6]}.${request[7]}`;
+      const port = request.readUInt16BE(8);
+      connections.push({ host, port });
+      const upstream = net.createConnection({ host, port, allowHalfOpen: true });
+      upstream.once("connect", () => {
+        socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
+        if (buffer.length > 0) upstream.write(buffer);
+        socket.pipe(upstream);
+        upstream.pipe(socket);
+      });
+      upstream.once("error", () => socket.destroy());
+      upstream.once("close", () => socket.destroy());
+      socket.once("close", () => upstream.destroy());
+    };
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (stage === "greeting" && buffer.length >= 3) {
+        const greeting = buffer.subarray(0, 3);
+        buffer = buffer.subarray(3);
+        assert.equal(greeting[0], 5, "SOCKS 版本不正确");
+        assert.equal(greeting[2], 0, "helper 应该只提供无认证方式");
+        socket.write(Buffer.from([5, 0]));
+        stage = "request";
+      }
+      if (stage === "request" && buffer.length >= 10) {
+        const request = buffer.subarray(0, 10);
+        buffer = buffer.subarray(10);
+        assert.equal(request[0], 5, "CONNECT 版本不正确");
+        assert.equal(request[1], 1, "helper 应该发 CONNECT");
+        assert.equal(request[3], 1, "helper 应该用 IPv4 地址");
+        stage = "piping";
+        connectUpstream(request);
+      }
+    });
+    socket.on("error", () => {});
+  });
+  t.after(() => closeServer(proxy.server));
+  return { ...proxy, connections };
+}
+
 test("start 写出 ready、目录权限、窄链接和 health 鉴权", { timeout: 30000 }, async (t) => {
   const home = await makeTempHome();
   const helper = startHelperProcess(home);
@@ -577,6 +627,118 @@ test("POST /tunnel 把 TCP 目标接到假 daemon，校验 ack 后转发", { tim
     message: "daemon 没有收到目标的回声",
   });
   assert.ok(!helper.text().includes(ready.token), "tunnel 日志不能包含 token");
+});
+
+test("POST /tunnel 经客户端 SOCKS5 连接 daemon", { timeout: 30000 }, async (t) => {
+  const home = await makeTempHome();
+  const helper = startHelperProcess(home);
+  t.after(async () => {
+    helper.child.kill("SIGKILL");
+    runHelper(home, "stop");
+    await removeDir(home);
+  });
+  const ready = await waitForReady(home);
+
+  const received = [];
+  const target = await startServer((socket) => {
+    socket.on("data", (chunk) => {
+      received.push(chunk.toString("utf8"));
+      socket.write(`echo:${chunk.toString("utf8")}`);
+    });
+  });
+  t.after(() => closeServer(target.server));
+
+  const ack = randomBytes(32).toString("base64url");
+  let daemonSocket = null;
+  let ticketBytes = null;
+  let buffered = Buffer.alloc(0);
+  const daemon = await startServer((socket) => {
+    daemonSocket = socket;
+    socket.on("data", (chunk) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (!ticketBytes && buffered.length >= 32) {
+        ticketBytes = buffered.subarray(0, 32);
+        buffered = buffered.subarray(32);
+        socket.write(Buffer.from(ack, "base64url"));
+      }
+    });
+  });
+  t.after(async () => {
+    daemonSocket?.destroy();
+    await closeServer(daemon.server);
+  });
+
+  const proxy = await startSocks5Proxy(t);
+  const ticket = randomBytes(32).toString("base64url");
+  const response = await httpRequest({
+    port: ready.port,
+    method: "POST",
+    requestPath: "/tunnel",
+    headers: {
+      Authorization: `Bearer ${ready.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      target: { kind: "tcp", host: "127.0.0.1", port: target.port },
+      requestedBy: "test",
+      port: daemon.port,
+      socksPort: proxy.port,
+      requestId: randomBytes(9).toString("base64url"),
+      ticket,
+      ack,
+    }),
+    timeout: 5000,
+  });
+  assert.equal(response.status, 200, response.body.toString("utf8"));
+
+  await waitFor(() => daemonSocket, { message: "helper 没有经代理连接假 daemon" });
+  assert.deepEqual(proxy.connections, [{ host: "127.0.0.1", port: daemon.port }]);
+  await waitFor(() => ticketBytes !== null, { message: "假 daemon 没有收到 ticket" });
+  assert.deepEqual(ticketBytes, Buffer.from(ticket, "base64url"));
+
+  daemonSocket.write("to-agent");
+  await waitFor(() => received.length > 0, { message: "目标没有收到 daemon 数据" });
+  await waitFor(() => buffered.toString("utf8").includes("echo:to-agent"), {
+    message: "daemon 没有收到目标的回声",
+  });
+});
+
+test("POST /tunnel host 代理连不上时返回明确的 502", { timeout: 30000 }, async (t) => {
+  const home = await makeTempHome();
+  const helper = startHelperProcess(home);
+  t.after(async () => {
+    helper.child.kill("SIGKILL");
+    runHelper(home, "stop");
+    await removeDir(home);
+  });
+  const ready = await waitForReady(home);
+
+  const target = await startServer(() => {});
+  t.after(() => closeServer(target.server));
+
+  const response = await httpRequest({
+    port: ready.port,
+    method: "POST",
+    requestPath: "/tunnel",
+    headers: {
+      Authorization: `Bearer ${ready.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      target: { kind: "tcp", host: "127.0.0.1", port: target.port },
+      requestedBy: "test",
+      port: await freePort(),
+      socksPort: await freePort(),
+      requestId: randomBytes(9).toString("base64url"),
+      ticket: randomBytes(32).toString("base64url"),
+      ack: randomBytes(32).toString("base64url"),
+    }),
+    timeout: 5000,
+  });
+  assert.equal(response.status, 502);
+  const body = JSON.parse(response.body.toString("utf8"));
+  assert.match(body.error, /host 代理/);
+  assert.match(body.error, /ECONNREFUSED|连接超时/);
 });
 
 test("POST /tunnel daemon 半关闭写端后仍能转发目标的回复", { timeout: 30000 }, async (t) => {

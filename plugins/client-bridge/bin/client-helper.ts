@@ -27,6 +27,10 @@ const TOKEN_BYTES = 32;
 const HELPER_ID_BYTES = 16;
 // helper 确认 ack 和目标都还活着之后写给 daemon 的 1 字节；daemon 收到它才认为握手完成。
 const DAEMON_CONFIRM_BYTE = 0x01;
+const SOCKS5_VERSION = 0x05;
+const SOCKS5_AUTH_NONE = 0x00;
+const SOCKS5_CMD_CONNECT = 0x01;
+const SOCKS5_ATYP_IPV4 = 0x01;
 const SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const HELPER_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{12}$/;
@@ -309,6 +313,7 @@ function parseTarget(value: unknown): ClientTarget {
 interface TunnelInput {
   target: ClientTarget;
   port: number;
+  socksPort: number | null;
   requestIdBytes: Buffer;
   ticketBytes: Buffer;
   ackBytes: Buffer;
@@ -320,6 +325,17 @@ function parseTunnelInput(value: unknown): TunnelInput {
   const target = parseTarget(value.target);
   if (!Number.isInteger(value.port) || (value.port as number) < 1 || (value.port as number) > 65535) {
     throw new Error("port 无效");
+  }
+  let socksPort: number | null = null;
+  if (value.socksPort !== undefined && value.socksPort !== null) {
+    if (
+      !Number.isInteger(value.socksPort) ||
+      (value.socksPort as number) < 1 ||
+      (value.socksPort as number) > 65535
+    ) {
+      throw new Error("socksPort 无效");
+    }
+    socksPort = value.socksPort as number;
   }
   if (typeof value.requestId !== "string" || !REQUEST_ID_PATTERN.test(value.requestId)) {
     throw new Error("requestId 无效");
@@ -343,6 +359,7 @@ function parseTunnelInput(value: unknown): TunnelInput {
   return {
     target,
     port: value.port as number,
+    socksPort,
     requestIdBytes,
     ticketBytes,
     ackBytes,
@@ -417,13 +434,20 @@ function connectSocket(options: net.NetConnectOpts, timeoutMs: number): Promise<
 }
 
 /** 读取固定长度的握手回复；多读到的字节留给后续转发。 */
-function readExact(socket: net.Socket, length: number, timeoutMs: number): Promise<Buffer> {
+function readExact(
+  socket: net.Socket,
+  length: number,
+  timeoutMs: number,
+  labels: { timeout?: string; closed?: string } = {},
+): Promise<Buffer> {
+  const timeoutMessage = labels.timeout ?? "等待 daemon 确认超时";
+  const closedMessage = labels.closed ?? "daemon 连接已关闭";
   return new Promise((resolve, reject) => {
     let buffered = Buffer.alloc(0);
     let settled = false;
     const timer = setTimeout(() => {
       socket.destroy();
-      fail(new Error("等待 daemon 确认超时"));
+      fail(new Error(timeoutMessage));
     }, timeoutMs);
     const cleanup = (): void => {
       clearTimeout(timer);
@@ -448,12 +472,84 @@ function readExact(socket: net.Socket, length: number, timeoutMs: number): Promi
       if (extra.length > 0) socket.unshift(extra);
       resolve(value);
     };
-    const onClose = (): void => fail(new Error("daemon 连接已关闭"));
+    const onClose = (): void => fail(new Error(closedMessage));
     const onError = (error: Error): void => fail(error);
     socket.on("data", onData);
     socket.once("close", onClose);
     socket.once("error", onError);
+    // SOCKS5 握手前 socket 可能刚被上一次 readExact 暂停；监听器挂好后再恢复流动。
+    socket.resume();
   });
+}
+
+/**
+ * 通过 Paseo 桌面端的本地 SOCKS5 连到 daemon 宿主上的 listener。
+ * CONNECT 的目标固定写 127.0.0.1：这个地址由 host 代理在 daemon 宿主侧解析，
+ * 不是 helper 自己所在的机器，所以远程 client 也能连到 daemon 的 loopback。
+ */
+async function connectDaemonViaSocks5(
+  socksPort: number,
+  daemonPort: number,
+  timeoutMs: number,
+): Promise<net.Socket> {
+  const socket = await connectSocket({ host: "127.0.0.1", port: socksPort }, timeoutMs);
+  try {
+    socket.write(Buffer.from([SOCKS5_VERSION, 0x01, SOCKS5_AUTH_NONE]));
+    const greeting = await readExact(socket, 2, timeoutMs, {
+      timeout: "host 代理握手超时",
+      closed: "host 代理在握手期间断开",
+    });
+    if (greeting[0] !== SOCKS5_VERSION || greeting[1] !== SOCKS5_AUTH_NONE) {
+      throw new Error(`host 代理不接受无认证方式（${greeting.toString("hex")}）`);
+    }
+
+    socket.write(
+      Buffer.from([
+        SOCKS5_VERSION,
+        SOCKS5_CMD_CONNECT,
+        0x00,
+        SOCKS5_ATYP_IPV4,
+        127,
+        0,
+        0,
+        1,
+        (daemonPort >> 8) & 0xff,
+        daemonPort & 0xff,
+      ]),
+    );
+    const header = await readExact(socket, 4, timeoutMs, {
+      timeout: "host 代理没有返回 CONNECT 结果",
+      closed: "host 代理在 CONNECT 期间断开",
+    });
+    if (header[0] !== SOCKS5_VERSION) {
+      throw new Error(`host 代理返回了不支持的 SOCKS 版本 ${header[0]}`);
+    }
+    if (header[1] !== 0x00) {
+      throw new Error(`host 代理拒绝连接 daemon（SOCKS5 返回码 ${header[1]}）`);
+    }
+    if (header[3] === 0x01 || header[3] === 0x04) {
+      await readExact(socket, (header[3] === 0x01 ? 4 : 16) + 2, timeoutMs, {
+        timeout: "host 代理的 CONNECT 回复不完整",
+        closed: "host 代理在 CONNECT 期间断开",
+      });
+    } else if (header[3] === 0x03) {
+      // 域名形式的 BND.ADDR：先读长度字节，再读域名和端口。
+      const lengthByte = await readExact(socket, 1, timeoutMs, {
+        timeout: "host 代理的 CONNECT 回复不完整",
+        closed: "host 代理在 CONNECT 期间断开",
+      });
+      await readExact(socket, lengthByte[0] + 2, timeoutMs, {
+        timeout: "host 代理的 CONNECT 回复不完整",
+        closed: "host 代理在 CONNECT 期间断开",
+      });
+    } else {
+      throw new Error(`host 代理返回了不支持的地址类型 ${header[3]}`);
+    }
+    return socket;
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
 }
 
 function pipeTunnel(left: net.Socket, right: net.Socket): void {
@@ -855,13 +951,18 @@ async function startHelper(paths: HelperPaths): Promise<void> {
 
     let daemonSocket: net.Socket;
     try {
-      daemonSocket = await connectSocket(
-        { host: "127.0.0.1", port: input.port },
-        DAEMON_CONNECT_TIMEOUT_MS,
-      );
+      daemonSocket = input.socksPort
+        ? await connectDaemonViaSocks5(input.socksPort, input.port, DAEMON_CONNECT_TIMEOUT_MS)
+        : await connectSocket(
+            { host: "127.0.0.1", port: input.port },
+            DAEMON_CONNECT_TIMEOUT_MS,
+          );
     } catch (error) {
       targetSocket.destroy();
-      sendJson(res, 502, { error: `无法连接 daemon：${errorMessage(error)}` }, origin);
+      const prefix = input.socksPort
+        ? "无法通过客户端 host 代理连接 daemon"
+        : "无法连接 daemon（127.0.0.1 是 helper 所在机器的 loopback；如果 daemon 在另一台机器，需要先在 Paseo 里打开一次内置浏览器初始化 host 代理）";
+      sendJson(res, 502, { error: `${prefix}：${errorMessage(error)}` }, origin);
       return;
     }
 

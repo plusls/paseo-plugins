@@ -19,6 +19,8 @@ export interface ClientBridgeEnvironment {
   platform(): ClientPlatform | null;
   readReady(): Promise<HelperReady | null>;
   getProblem(): string | null;
+  /** client 本地 Paseo host 代理的 SOCKS5 端口；远程 daemon 靠它访问 daemon 的 loopback。 */
+  readSocksPort(): Promise<number | null>;
   fetch: typeof globalThis.fetch;
 }
 
@@ -102,6 +104,14 @@ async function checkHealth(
 async function readErrorDetail(response: Response): Promise<string> {
   try {
     const text = await response.text();
+    try {
+      const body: unknown = JSON.parse(text);
+      if (body && typeof body === "object" && typeof (body as { error?: unknown }).error === "string") {
+        return (body as { error: string }).error;
+      }
+    } catch {
+      // 非 JSON 错误体按原文展示。
+    }
     return text.length > 300 ? `${text.slice(0, 300)}…` : text;
   } catch {
     return "";
@@ -169,6 +179,8 @@ export function startClientBridge(
     }
     const { signal, done } = timeoutSignal(TUNNEL_POST_TIMEOUT_MS);
     try {
+      // host 代理只对远程 host 存在；同机部署没有它就是 null，helper 会走直连。
+      const socksPort = await env.readSocksPort().catch(() => null);
       const response = await env.fetch(`http://127.0.0.1:${ready.port}/tunnel`, {
         method: "POST",
         headers: {
@@ -182,6 +194,7 @@ export function startClientBridge(
           port: event.port,
           ticket: event.ticket,
           ack: event.ack,
+          socksPort,
         }),
         signal,
       });

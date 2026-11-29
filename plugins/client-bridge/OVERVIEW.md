@@ -13,6 +13,8 @@
 
 helper 把端口、PID、token、稳定 helperId 和本机 ssh-agent 目标写进 `<PASEO_HOME>/client-helper/ready/ready.json`。桌面客户端通过 `<PASEO_HOME>/desktop-attachments/client-helper` 这个窄目录链接读取它，确认 `/health` 后以 helperId 作为 clientId 订阅 daemon。daemon 插件连接 `<PASEO_HOME>/client-bridge/link.sock`，写入 `{ target, requestedBy, clientId? }`；插件 server 为这次转发生成 ticket 和 ack，推给对应 client，helper 再回连 daemon listener、校验 ack、确认目标存活。
 
+回连 daemon 时，桌面客户端会读取 Paseo 为远程 host 维护的本地 SOCKS5，把 `socksPort` 一起交给 helper；helper 通过它 `CONNECT` daemon 宿主的 `127.0.0.1:<listener port>`。同机或 WSL2 mirrored 等 localhost 互通环境没有这个代理，helper 直接连接。远程 host 需要先在 workspace 里打开一次内置浏览器初始化 host 代理，面板会显示状态并提供入口。
+
 `ready.json` 里的 `sshAgentTarget` 只是 helper 发现的本机 ssh-agent 目标，client-bridge 自己不使用；ssh-agent 转发在独立插件 [ssh-agent-bridge](../ssh-agent-bridge/OVERVIEW.md) 中实现。
 
 helper 不随插件自动启动，需要用户执行一键脚本并保持前台运行。脚本支持 `start`、`status`、`stop`、`restart`。
@@ -31,7 +33,7 @@ helper 只监听 `127.0.0.1`，校验 Bearer token、`Host` 和 `Origin`，只�
 ## 限制
 
 - 只在 Paseo 桌面客户端里工作
-- daemon 与桌面客户端必须 localhost 互通；远程 daemon 需要额外中继，当前未实现
+- daemon 与桌面客户端必须 localhost 互通；远程 host 需要 Paseo 桌面端已初始化 host 代理（打开过内置浏览器），helper 经本地 SOCKS5 回连 daemon
 - 同一 daemon 可以注册多个 helper；不带 clientId 的请求交给最后订阅的 client，带 clientId 的请求只交给对应 helper
 - 本插件只提供通道原语，不包含具体适配。ssh-agent 适配见 ssh-agent-bridge；Playwright 和 VS Code 适配不在本轮范围内
-- 依赖 Paseo 桌面客户端的私有桥命令 `desktop_daemon_status` 和 `read_file_base64`，Paseo 升级后需要复核
+- 依赖 Paseo 桌面客户端的私有桥命令 `desktop_daemon_status`、`read_file_base64` 和 `browser.getHostProxyStatus`，Paseo 升级后需要复核

@@ -2,7 +2,7 @@ import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useSyncExternalStore } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   clientLinkSnapshot,
   targetLabel,
@@ -10,7 +10,11 @@ import {
   type RecentTunnel,
 } from "../shared/link";
 import { getBridgeState, subscribeBridge, type BridgeState } from "./controller";
-import { desktopBridgeAvailable, desktopBridgePlatform } from "./desktop";
+import {
+  desktopBridgeAvailable,
+  desktopBridgePlatform,
+  readHostProxyStatus,
+} from "./desktop";
 
 const START_HELPER_BASE =
   "https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin";
@@ -56,12 +60,25 @@ function clientLabel(client: ClientEntry): string {
   return `${client.clientId} · ${client.platform} · helper ${client.helperVersion}`;
 }
 
-export function ClientBridgePanel({ theme, layout }: PluginWorkspacePanelProps) {
+export function ClientBridgePanel({
+  theme,
+  layout,
+  host,
+  workspaceId,
+  navigation,
+}: PluginWorkspacePanelProps) {
   const bridge = useSyncExternalStore(subscribeBridge, getBridgeState);
   const fetchSnapshot = useRpc(clientLinkSnapshot);
   const snapshotQuery = useQuery({
     queryKey: ["client-bridge", "snapshot"],
     queryFn: () => fetchSnapshot({}),
+    refetchInterval: 2_000,
+    retry: false,
+  });
+  const hostProxyQuery = useQuery({
+    queryKey: ["client-bridge", "host-proxy", host.id],
+    queryFn: () => readHostProxyStatus(host.id),
+    enabled: desktopBridgeAvailable(),
     refetchInterval: 2_000,
     retry: false,
   });
@@ -120,6 +137,14 @@ export function ClientBridgePanel({ theme, layout }: PluginWorkspacePanelProps) 
         color: theme.colors.foreground,
         fontWeight: "600" as const,
       },
+      button: {
+        alignSelf: "flex-start" as const,
+        borderColor: theme.colors.border,
+        borderWidth: 1,
+        borderRadius: 6,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+      },
     }),
     [theme, layout.compact],
   );
@@ -168,6 +193,45 @@ export function ClientBridgePanel({ theme, layout }: PluginWorkspacePanelProps) 
           <Text style={styles.muted} selectable>
             订阅状态：{bridge.subscribed ? "已注册到 daemon" : "未注册"}
           </Text>
+        </View>
+      </View>
+
+      <View style={styles.section}>
+        <Text style={styles.rowTitle}>host 代理</Text>
+        <View style={styles.card}>
+          <Text style={styles.text} selectable>
+            {hostProxyQuery.data?.socksPort
+              ? `SOCKS5 127.0.0.1:${hostProxyQuery.data.socksPort}`
+              : "未初始化"}
+          </Text>
+          <Text style={styles.muted}>
+            远程 daemon 的 tunnel 经这个本地 SOCKS5 回连 daemon 的 loopback；同机部署不需要。
+          </Text>
+          {hostProxyQuery.data?.socksPort ? null : (
+            <>
+              <Text style={styles.muted} selectable>
+                {hostProxyQuery.data?.status
+                  ? `状态：${hostProxyQuery.data.status}`
+                  : "桌面端尚未为该 host 建立代理。"}
+              </Text>
+              {navigation?.openBrowser ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="打开内置浏览器并初始化 host 代理"
+                  style={styles.button}
+                  onPress={() =>
+                    navigation.openBrowser?.({
+                      url: "https://paseo.sh/",
+                      workspaceId,
+                      serverId: host.id,
+                    })
+                  }
+                >
+                  <Text style={styles.text}>打开内置浏览器初始化</Text>
+                </Pressable>
+              ) : null}
+            </>
+          )}
         </View>
       </View>
 

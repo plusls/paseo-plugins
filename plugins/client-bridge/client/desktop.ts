@@ -16,9 +16,17 @@ import {
  * helper 直接写 attachments 或手动配置。
  */
 
+interface HostProxyStatus {
+  status?: string;
+  socksPort?: number | null;
+}
+
 interface PaseoDesktopBridge {
   platform?: string;
   invoke?: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+  browser?: {
+    getHostProxyStatus?: (serverId: string) => Promise<HostProxyStatus | null>;
+  };
 }
 
 const DESKTOP_DAEMON_STATUS = "desktop_daemon_status";
@@ -41,6 +49,28 @@ export function desktopBridgePlatform(): ClientPlatform | null {
 
 export function desktopBridgeAvailable(): boolean {
   return bridge() !== null;
+}
+
+/**
+ * Paseo 桌面端为远程 host 起的本地 SOCKS5。只有该 host 打开过内置浏览器后才会创建；
+ * 有了它，helper 才能从 client 机器访问 daemon 宿主上的 loopback listener。
+ */
+export async function readHostProxyStatus(serverId: string): Promise<HostProxyStatus | null> {
+  const desktop = bridge();
+  const getStatus = desktop?.browser?.getHostProxyStatus;
+  if (!getStatus || !desktop.browser) return null;
+  try {
+    return await getStatus.call(desktop.browser, serverId);
+  } catch {
+    return null;
+  }
+}
+
+/** host 代理可用时返回本地 SOCKS5 端口；未初始化或不是桌面客户端时返回 null。 */
+export async function readHostProxySocksPort(serverId: string): Promise<number | null> {
+  const status = await readHostProxyStatus(serverId);
+  const port = status?.socksPort;
+  return typeof port === "number" && Number.isInteger(port) && port > 0 ? port : null;
 }
 
 export function getDesktopProblem(): string | null {
