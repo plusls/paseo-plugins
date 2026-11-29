@@ -3,7 +3,17 @@ import reactHooks from "eslint-plugin-react-hooks";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-  { ignores: ["**/node_modules/", "**/dist/"] },
+  {
+    ignores: [
+      "**/node_modules/",
+      "**/dist/",
+      // client-bridge 的 helper 和两个插件测试用到的模块由 TypeScript 生成，不按源码检查
+      "plugins/client-bridge/bin/client-helper.cjs",
+      "plugins/client-bridge/test/.build/",
+      "plugins/ssh-agent-bridge/test/.build/",
+      "plugins/ssh-agent-bridge/test/.cross/",
+    ],
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

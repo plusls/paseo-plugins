@@ -4,6 +4,9 @@ node_modules/
 # 构建产物
 dist/
 *.tgz
+plugins/client-bridge/test/.build/
+plugins/ssh-agent-bridge/test/.build/
+plugins/ssh-agent-bridge/test/.cross/
 
 # 日志
 *.log

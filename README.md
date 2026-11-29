@@ -8,17 +8,21 @@ Paseo 插件集合，使用 pnpm workspace 管理。每个插件仍然独立安�
 | --- | --- |
 | [aio-quota](plugins/aio-quota/README.md) | 在侧边栏显示 AIO Coding Hub 的 Codex 额度 |
 | [chat-find-from-view](plugins/chat-find-from-view/README.md) | 聊天内 Ctrl+F 从当前视口的第一条可见消息开始查找 |
+| [client-bridge](plugins/client-bridge/README.md) | 在 daemon 插件和桌面客户端所在机器之间建立通用字节通道 |
+| [ssh-agent-bridge](plugins/ssh-agent-bridge/README.md) | 经 client-bridge 把 daemon 的 ssh-agent 请求转发到桌面客户端所在机器 |
 | [context-headroom](plugins/context-headroom/README.md) | 在 composer 显示当前 agent 的上下文余量 |
 | [human-tokens](plugins/human-tokens/README.md) | 统计人类实际读到的 AI token、输入、回读和上下文切换 |
 | [session-location](plugins/session-location/README.md) | 在 composer 显示当前 agent 会话所在的目录 |
 
 ## 安装
 
-要求 Paseo 0.17.1 或更高版本。以下命令以仓库已推送到 GitHub 为前提。从 monorepo 子目录安装：
+要求 Paseo 0.17.1 或更高版本，其中 `client-bridge` 和 `ssh-agent-bridge` 需要 0.18.0 或更高版本。以下命令以仓库已推送到 GitHub 为前提。从 monorepo 子目录安装：
 
 ```bash
 paseo plugin install github:plusls/paseo-plugins:plugins/aio-quota
 paseo plugin install github:plusls/paseo-plugins:plugins/chat-find-from-view
+paseo plugin install github:plusls/paseo-plugins:plugins/client-bridge
+paseo plugin install github:plusls/paseo-plugins:plugins/ssh-agent-bridge
 paseo plugin install github:plusls/paseo-plugins:plugins/context-headroom
 paseo plugin install github:plusls/paseo-plugins:plugins/human-tokens
 paseo plugin install github:plusls/paseo-plugins:plugins/session-location
@@ -31,6 +35,8 @@ paseo plugin install github:plusls/paseo-plugins:plugins/session-location
 ```bash
 paseo plugin install "$PWD/plugins/aio-quota"
 paseo plugin install "$PWD/plugins/chat-find-from-view"
+paseo plugin install "$PWD/plugins/client-bridge"
+paseo plugin install "$PWD/plugins/ssh-agent-bridge"
 paseo plugin install "$PWD/plugins/context-headroom"
 paseo plugin install "$PWD/plugins/human-tokens"
 paseo plugin install "$PWD/plugins/session-location"
@@ -55,12 +61,21 @@ eslint 配置和 `tsconfig.json` 都在仓库根目录，统一检查所有插�
 ```bash
 pnpm --filter aio-quota pack --pack-destination "$PWD/dist"
 pnpm --filter chat-find-from-view pack --pack-destination "$PWD/dist"
+pnpm --filter client-bridge pack --pack-destination "$PWD/dist"
+pnpm --filter ssh-agent-bridge pack --pack-destination "$PWD/dist"
 pnpm --filter context-headroom pack --pack-destination "$PWD/dist"
 pnpm --filter human-tokens pack --pack-destination "$PWD/dist"
 pnpm --filter session-location pack --pack-destination "$PWD/dist"
 ```
 
-产物在 `dist/<插件名>-<version>.tgz`。插件没有运行时依赖，Paseo 直接编译 TypeScript，不需要额外的构建步骤。
+产物在 `dist/<插件名>-<version>.tgz`。插件本身没有运行时依赖，Paseo 直接编译插件入口。`client-bridge` 的 helper 是独立脚本，修改 `plugins/client-bridge/bin/client-helper.ts` 后需要执行 `pnpm --filter client-bridge build:helper`，生成的 `client-helper.cjs` 会提交到仓库。
+
+`client-bridge` 有本地测试，使用 Node 内置的 `node:test`；`ssh-agent-bridge` 也有自己的测试：
+
+```bash
+pnpm --filter client-bridge test
+pnpm --filter ssh-agent-bridge test
+```
 
 ## Git hook
 
@@ -83,6 +98,8 @@ paseo-plugins/
   plugins/
     aio-quota/
     chat-find-from-view/
+    client-bridge/
+    ssh-agent-bridge/
     context-headroom/
     human-tokens/
     session-location/

@@ -20,6 +20,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run lint
       - run: pnpm run typecheck
+      - name: Test client-bridge
+        run: pnpm --filter client-bridge test
+      - name: Test ssh-agent-bridge
+        run: pnpm --filter ssh-agent-bridge test
+      - name: Check built helper is committed
+        run: |
+          git ls-files --error-unmatch -- plugins/client-bridge/bin/client-helper.cjs
+          git diff --exit-code -- plugins/client-bridge/bin/client-helper.cjs
       - name: Pack plugins
         run: |
           mkdir -p dist
