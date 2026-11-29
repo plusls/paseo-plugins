@@ -46,10 +46,14 @@ function tunnelEvent(requestId) {
 function createFakeClient() {
   const subscribes = [];
   const failures = [];
+  const rpcs = [];
   const context = {
-    rpc(_contract, input) {
-      failures.push(input);
-      return Promise.resolve({ rejected: true });
+    rpc(contract, input) {
+      rpcs.push({ name: contract.name, input });
+      if (contract.name === "client-link.fail") failures.push(input);
+      return Promise.resolve(
+        contract.name === "client-link.touch" ? { accepted: true } : { rejected: true },
+      );
     },
     subscribe(_contract, input, onEvent, options) {
       const record = {
@@ -75,7 +79,7 @@ function createFakeClient() {
       return record.handle;
     },
   };
-  return { context, subscribes, failures };
+  return { context, subscribes, failures, rpcs };
 }
 
 function createEnv(overrides = {}) {
@@ -88,12 +92,20 @@ function createEnv(overrides = {}) {
     hostProxy: null,
     ...overrides,
   };
+  const activity = [];
   const env = {
     desktopAvailable: () => settings.desktop,
     platform: () => settings.platform,
     readReady: async () => settings.ready,
     getProblem: () => null,
     readHostProxy: async () => settings.hostProxy,
+    subscribeActivity: (listener) => {
+      activity.push(listener);
+      return () => {
+        const index = activity.indexOf(listener);
+        if (index >= 0) activity.splice(index, 1);
+      };
+    },
     fetch: async (input, init) => {
       const url = String(input);
       if (url.endsWith("/health")) {
@@ -102,7 +114,7 @@ function createEnv(overrides = {}) {
       return settings.tunnel ? settings.tunnel(init) : jsonResponse({ ok: true });
     },
   };
-  return { env, settings };
+  return { env, settings, activity };
 }
 
 test("helper 健康时注册订阅，停止时释放", { timeout: 15000 }, async (t) => {
@@ -127,6 +139,31 @@ test("helper 健康时注册订阅，停止时释放", { timeout: 15000 }, async
   stop();
   assert.equal(record.released, true);
   assert.equal(getBridgeState().subscribed, false);
+});
+
+test("用户交互按节流上报活跃 client", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env, activity } = createEnv();
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(() => getBridgeState().subscribed && fake.subscribes.length === 1, {
+    message: "没有建立订阅",
+  });
+  assert.equal(activity.length, 1, "controller 应安装一个活动监听");
+  assert.equal(
+    fake.rpcs.filter((rpc) => rpc.name === "client-link.touch").length,
+    0,
+    "订阅建立本身不算用户交互",
+  );
+
+  activity[0]();
+  activity[0]();
+  await waitFor(
+    () => fake.rpcs.filter((rpc) => rpc.name === "client-link.touch").length === 1,
+    { message: "没有上报用户交互" },
+  );
+  const touch = fake.rpcs.find((rpc) => rpc.name === "client-link.touch");
+  assert.equal(touch.input.clientId, "helper-a");
 });
 
 test("helper 协议版本不匹配时不订阅并提示 restart", { timeout: 15000 }, async (t) => {

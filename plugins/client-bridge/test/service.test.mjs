@@ -106,6 +106,13 @@ async function readStatus(socket, reader) {
   return { ok: false, message };
 }
 
+async function readQuery(reader) {
+  const status = await reader.read(1);
+  const length = (await reader.read(2)).readUInt16BE(0);
+  const body = length > 0 ? await reader.read(length) : Buffer.alloc(0);
+  return { status: status[0], body: body.toString("utf8") };
+}
+
 async function startService(t, home) {
   const { handlers, link } = createHarness();
   const service = createLinkService(link, { home });
@@ -124,6 +131,34 @@ async function connectApi(t, socketPath) {
   t.after(() => socket.destroy());
   return { socket, reader: createReader(socket) };
 }
+
+test("link service 查询按最后交互选出的活跃 client", { timeout: 15000 }, async (t) => {
+  const home = await makeTempHome("cb-service-");
+  t.after(() => removeDir(home));
+  const { handlers, service } = await startService(t, home);
+  const c1 = subscribe(handlers, "c1");
+  const c2 = subscribe(handlers, "c2");
+
+  // 没有交互记录时返回最后订阅的 client。
+  const first = await connectApi(t, service.socketPath);
+  writeRequest(first.socket, { query: "active-client" });
+  const firstResponse = await readQuery(first.reader);
+  assert.equal(firstResponse.status, 1);
+  assert.deepEqual(JSON.parse(firstResponse.body), { activeClientId: "c2" });
+
+  handlers.get("client-link.touch")({ clientId: "c1" });
+  const second = await connectApi(t, service.socketPath);
+  writeRequest(second.socket, { query: "active-client" });
+  const secondResponse = await readQuery(second.reader);
+  assert.deepEqual(JSON.parse(secondResponse.body), { activeClientId: "c1" });
+
+  c1.controller.abort();
+  c2.controller.abort();
+  const empty = await connectApi(t, service.socketPath);
+  writeRequest(empty.socket, { query: "active-client" });
+  const emptyResponse = await readQuery(empty.reader);
+  assert.deepEqual(JSON.parse(emptyResponse.body), { activeClientId: null });
+});
 
 test("link service 通过活跃 client 建立双向通道", { timeout: 15000 }, async (t) => {
   const home = await makeTempHome("cb-service-");

@@ -13,13 +13,19 @@ const MAX_REQUEST_BYTES = 4 * 1024;
 const REQUEST_TIMEOUT_MS = 5_000;
 const ERROR_TEXT_LIMIT = 500;
 
-const requestSchema = z.object({
+const tunnelRequestSchema = z.object({
   target: clientTargetSchema,
   requestedBy: z.string().min(1).max(100),
   // 适配插件带上目标上报方的 helperId 时，只把请求交给那个 helper；
   // 不带时沿用“当前活跃 client”，供没有身份概念的通用调用方使用。
   clientId: z.string().min(1).max(100).optional(),
 });
+
+const activeClientRequestSchema = z.object({
+  query: z.literal("active-client"),
+});
+
+const requestSchema = z.union([tunnelRequestSchema, activeClientRequestSchema]);
 
 export interface LinkServiceOptions {
   home: string;
@@ -54,6 +60,16 @@ function sendError(socket: Socket, message: string): void {
   const body = Buffer.from(message.slice(0, ERROR_TEXT_LIMIT), "utf8").subarray(0, 0xffff);
   const header = Buffer.alloc(3);
   header[0] = STATUS_ERROR;
+  header.writeUInt16BE(body.length, 1);
+  socket.end(Buffer.concat([header, body]));
+}
+
+/** 查询响应和错误共用 3 字节头；成功时后面是 JSON `{ activeClientId }`。 */
+function sendActiveClient(socket: Socket, activeClientId: string | null): void {
+  if (socket.destroyed) return;
+  const body = Buffer.from(JSON.stringify({ activeClientId }), "utf8");
+  const header = Buffer.alloc(3);
+  header[0] = STATUS_OK;
   header.writeUInt16BE(body.length, 1);
   socket.end(Buffer.concat([header, body]));
 }
@@ -136,6 +152,10 @@ async function handleConnection(link: ClientLink, socket: Socket): Promise<void>
   });
 
   const request = await readRequest(socket);
+  if ("query" in request) {
+    sendActiveClient(socket, link.activeClientId());
+    return;
+  }
   const tunnel = await link.connect(request.target, {
     requestedBy: request.requestedBy,
     clientId: request.clientId,

@@ -53,6 +53,10 @@ export const clientEntrySchema = z.object({
   helperVersion: z.string(),
   platform: clientPlatformSchema,
   connectedAt: z.string(),
+  // daemon 收到用户交互的时间戳（毫秒）；null 表示这个 client 还没有交互记录。
+  // 活跃 client 按这个时间选择，重连时由 client-bridge 保留。
+  // default(null) 让新版客户端仍能解析旧版 daemon 发来的状态事件。
+  lastInteractionAt: z.number().int().nonnegative().nullable().default(null),
 });
 
 export type ClientEntry = z.infer<typeof clientEntrySchema>;
@@ -122,4 +126,10 @@ export const clientLinkFail = defineRpc({
     message: z.string().max(500).optional(),
   }),
   output: z.object({ rejected: z.boolean() }),
+});
+
+export const clientLinkTouch = defineRpc({
+  name: "client-link.touch",
+  input: z.object({ clientId: z.string().min(1) }),
+  output: z.object({ accepted: z.boolean() }),
 });

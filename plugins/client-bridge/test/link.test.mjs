@@ -4,7 +4,7 @@ import net from "node:net";
 import test from "node:test";
 import { setImmediate } from "node:timers";
 import { createClientLink } from "./.build/server/link.js";
-import { waitFor } from "./util.mjs";
+import { delay, waitFor } from "./util.mjs";
 
 const TARGET = { kind: "unix", path: "/tmp/fake-agent.sock" };
 
@@ -83,6 +83,10 @@ function snapshot(handlers) {
   return handlers.get("client-link.snapshot")({});
 }
 
+function touch(handlers, clientId) {
+  return handlers.get("client-link.touch")({ clientId });
+}
+
 test("订阅注册 client、广播状态并出现在 snapshot", { timeout: 15000 }, async (t) => {
   const { handlers, link } = createHarness();
   t.after(() => link.close());
@@ -93,6 +97,7 @@ test("订阅注册 client、广播状态并出现在 snapshot", { timeout: 15000
   });
   assert.equal(status.activeClientId, "c1");
   assert.equal(status.clients.length, 1);
+  assert.equal(status.clients[0].lastInteractionAt, null);
   assert.ok(!Number.isNaN(Date.parse(status.clients[0].connectedAt)));
 
   link.setServicePath("/tmp/paseo-client-bridge/link.sock");
@@ -101,6 +106,41 @@ test("订阅注册 client、广播状态并出现在 snapshot", { timeout: 15000
   assert.equal(current.clients.length, 1);
   assert.deepEqual(current.recentTunnels, []);
   assert.equal(current.servicePath, "/tmp/paseo-client-bridge/link.sock");
+});
+
+test("活跃 client 按最后一次交互选择，重连保留交互时间", { timeout: 15000 }, async (t) => {
+  const { handlers, link } = createHarness();
+  t.after(() => link.close());
+  const c1 = subscribe(handlers, clientInput("c1"));
+  const c2 = subscribe(handlers, clientInput("c2"));
+  // 没有交互记录时仍按订阅顺序选最后一个。
+  assert.equal(snapshot(handlers).activeClientId, "c2");
+
+  assert.deepEqual(touch(handlers, "c1"), { accepted: true });
+  assert.equal(snapshot(handlers).activeClientId, "c1");
+  const firstInteraction = snapshot(handlers).clients.find(
+    (client) => client.clientId === "c1",
+  ).lastInteractionAt;
+  assert.ok(Number.isInteger(firstInteraction));
+
+  await delay(5);
+  c1.controller.abort();
+  const c1Again = subscribe(handlers, clientInput("c1"));
+  // helper 重连不能把活跃 client 切回 c2，也不能丢掉之前的交互时间。
+  assert.equal(snapshot(handlers).activeClientId, "c1");
+  assert.equal(
+    snapshot(handlers).clients.find((client) => client.clientId === "c1").lastInteractionAt,
+    firstInteraction,
+  );
+
+  await delay(5);
+  assert.deepEqual(touch(handlers, "c2"), { accepted: true });
+  assert.equal(snapshot(handlers).activeClientId, "c2");
+
+  c2.controller.abort();
+  assert.equal(snapshot(handlers).activeClientId, "c1");
+  assert.deepEqual(touch(handlers, "missing"), { accepted: false });
+  c1Again.controller.abort();
 });
 
 test("ticket 配对成功后双向转发，并保留 ticket 后的额外字节", { timeout: 15000 }, async (t) => {

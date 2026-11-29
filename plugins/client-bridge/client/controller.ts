@@ -3,6 +3,7 @@ import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/pl
 import {
   clientLinkFail,
   clientLinkSubscription,
+  clientLinkTouch,
   HELPER_PROTOCOL_VERSION,
   type ClientEntry,
   type ClientPlatform,
@@ -12,6 +13,7 @@ import {
 const POLL_MS = 5_000;
 const HEALTH_TIMEOUT_MS = 3_000;
 const TUNNEL_POST_TIMEOUT_MS = 15_000;
+const TOUCH_THROTTLE_MS = 5_000;
 
 /** client 本地 host 代理的快照。status 为 error 时 socksPort 仍可能可用，不能因此跳过 tunnel。 */
 export interface HostProxyInfo {
@@ -28,13 +30,15 @@ export interface ClientBridgeEnvironment {
   getProblem(): string | null;
   /** client 本地 Paseo host 代理；远程 daemon 靠它的 SOCKS5 访问 daemon 的 loopback。 */
   readHostProxy(): Promise<HostProxyInfo | null>;
+  /** 监听桌面端用户交互；native 返回 no-op，由 index.client.tsx 注入。 */
+  subscribeActivity(onActivity: () => void): () => void;
   fetch: typeof globalThis.fetch;
 }
 
 type ClientLinkEvent = SubscriptionEvent<typeof clientLinkSubscription>;
 type TunnelEvent = Extract<ClientLinkEvent, { type: "tunnel" }>;
 
-export type HelperStatus = Omit<HelperReady, "token" | "helperId">;
+export type HelperStatus = Omit<HelperReady, "token">;
 
 export interface BridgeState {
   phase: "unsupported" | "waiting-helper" | "ready";
@@ -84,8 +88,14 @@ function hostProxyDetail(hostProxy: HostProxyInfo | null): string {
 }
 
 function publicHelper(ready: HelperReady): HelperStatus {
-  const { version, port, pid, startedAt } = ready;
-  return { version, port, pid, startedAt };
+  // token 只用于本机 HTTP 鉴权，不能进入状态、日志和面板；helperId 用于面板标记本机。
+  return {
+    version: ready.version,
+    port: ready.port,
+    pid: ready.pid,
+    helperId: ready.helperId,
+    startedAt: ready.startedAt,
+  };
 }
 
 function timeoutSignal(timeoutMs: number): { signal: AbortSignal; done: () => void } {
@@ -146,10 +156,28 @@ export function startClientBridge(
 
   interface ActiveSubscription {
     key: string;
+    clientId: string;
     live: boolean;
     release(): void;
   }
   let subscription: ActiveSubscription | null = null;
+  let lastTouchAt = 0;
+
+  /**
+   * 把桌面端用户交互上报给 daemon，daemon 按最后一次交互选择活跃 client。
+   * 交互事件很密集，这里按时间节流；订阅未建立时不上报，避免旧 daemon 收到无主 RPC。
+   */
+  function touch(): void {
+    const current = subscription;
+    if (!current?.live) return;
+    const now = Date.now();
+    if (now - lastTouchAt < TOUCH_THROTTLE_MS) return;
+    lastTouchAt = now;
+    void client.rpc(clientLinkTouch, { clientId: current.clientId }).catch(() => {
+      // 旧版 daemon 没有这个 RPC；保持原来的订阅顺序选择即可。
+    });
+  }
+  const stopActivity = env.subscribeActivity(touch);
 
   function releaseSubscription(): void {
     const current = subscription;
@@ -296,6 +324,7 @@ export function startClientBridge(
 
     active = {
       key,
+      clientId: ready.helperId,
       live: false,
       release: () => {
         void handle.release().catch(() => {
@@ -430,6 +459,7 @@ export function startClientBridge(
   function stop(): void {
     if (stopped) return;
     stopped = true;
+    stopActivity();
     if (timer) {
       clearTimeout(timer);
       timer = null;

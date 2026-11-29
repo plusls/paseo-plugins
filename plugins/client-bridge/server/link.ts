@@ -9,6 +9,7 @@ import {
   clientLinkFail,
   clientLinkSnapshot,
   clientLinkSubscription,
+  clientLinkTouch,
   type ClientEntry,
   type ClientTarget,
   type RecentTunnel,
@@ -31,7 +32,7 @@ const HELPER_CONFIRM_BYTE = 0x01;
 
 interface Subscriber {
   entry: ClientEntry;
-  // 订阅顺序决定活跃 client；重新订阅会拿到新的 sequence。
+  // 没有任何交互记录时，订阅顺序决定活跃 client；有交互记录后以交互时间为准。
   sequence: number;
   signal: AbortSignal;
   push: PluginSubscriptionContext<ClientLinkEvent>["push"];
@@ -62,6 +63,8 @@ export interface ClientLinkConnectOptions {
 export interface ClientLink {
   /** 通过当前活跃 client 的 helper 建立到 target 的原始字节通道。 */
   connect(target: ClientTarget, options?: ClientLinkConnectOptions): Promise<Socket>;
+  /** 当前按最后交互选出的活跃 client；没有已注册 client 时为 null。 */
+  activeClientId(): string | null;
   setServicePath(path: string | null): void;
   close(): void;
 }
@@ -72,6 +75,10 @@ function errorMessage(error: unknown): string {
 
 export function createClientLink(server: PluginServerContext): ClientLink {
   const subscribers = new Map<string, Subscriber>();
+  // 交互记录按 clientId 保留到订阅断开之后：helper 短暂重连不应该丢掉“最后交互”
+  // 的先后关系；只保留最近若干个 helper，避免长期运行时无限增长。
+  const lastInteractionByClient = new Map<string, number>();
+  const LAST_INTERACTION_CLIENTS = 32;
   const pendingByTicket = new Map<string, PendingTunnel>();
   const pendingByRequest = new Map<string, PendingTunnel>();
   const handshakeSockets = new Set<Socket>();
@@ -83,10 +90,30 @@ export function createClientLink(server: PluginServerContext): ClientLink {
   let servicePath: string | null = null;
   let closed = false;
 
+  function rememberInteraction(clientId: string, at: number): void {
+    lastInteractionByClient.delete(clientId);
+    lastInteractionByClient.set(clientId, at);
+    if (lastInteractionByClient.size <= LAST_INTERACTION_CLIENTS) return;
+    const oldest = lastInteractionByClient.keys().next().value;
+    if (oldest !== undefined) lastInteractionByClient.delete(oldest);
+  }
+
   function activeSubscriber(): Subscriber | null {
     let active: Subscriber | null = null;
     for (const subscriber of subscribers.values()) {
-      if (!active || subscriber.sequence > active.sequence) active = subscriber;
+      if (!active) {
+        active = subscriber;
+        continue;
+      }
+      // 没有交互记录时都按 -1 比较，回退到订阅顺序。
+      const candidate = subscriber.entry.lastInteractionAt ?? -1;
+      const current = active.entry.lastInteractionAt ?? -1;
+      if (
+        candidate > current ||
+        (candidate === current && subscriber.sequence > active.sequence)
+      ) {
+        active = subscriber;
+      }
     }
     return active;
   }
@@ -345,14 +372,21 @@ export function createClientLink(server: PluginServerContext): ClientLink {
 
   server.handle(clientLinkSubscription, (input, context) => {
     if (closed) throw new Error("client-bridge 已停止");
-    const entry: ClientEntry = { ...input, connectedAt: new Date().toISOString() };
+    const previous = subscribers.get(input.clientId);
+    // 同一个 helper 重新订阅时保留最后交互时间，避免重连把活跃 client 切到别人。
+    const lastInteractionAt =
+      lastInteractionByClient.get(input.clientId) ?? previous?.entry.lastInteractionAt ?? null;
+    const entry: ClientEntry = {
+      ...input,
+      connectedAt: new Date().toISOString(),
+      lastInteractionAt,
+    };
     const subscriber: Subscriber = {
       entry,
       sequence: nextSequence++,
       signal: context.signal,
       push: context.push,
     };
-    const previous = subscribers.get(entry.clientId);
     subscribers.set(entry.clientId, subscriber);
     if (previous) rejectPendingsFor(entry.clientId, new Error("客户端重新订阅，原连接已取消"));
 
@@ -387,6 +421,16 @@ export function createClientLink(server: PluginServerContext): ClientLink {
     return { rejected: false };
   });
 
+  server.handle(clientLinkTouch, ({ clientId }) => {
+    const subscriber = subscribers.get(clientId);
+    if (!subscriber) return { accepted: false };
+    const at = Date.now();
+    subscriber.entry.lastInteractionAt = at;
+    rememberInteraction(clientId, at);
+    broadcastStatus();
+    return { accepted: true };
+  });
+
   server.handle(clientLinkSnapshot, () => ({
     activeClientId: activeSubscriber()?.entry.clientId ?? null,
     clients: [...subscribers.values()].map((subscriber) => subscriber.entry),
@@ -396,6 +440,9 @@ export function createClientLink(server: PluginServerContext): ClientLink {
 
   return {
     connect,
+    activeClientId() {
+      return activeSubscriber()?.entry.clientId ?? null;
+    },
     setServicePath(path) {
       servicePath = path;
     },

@@ -8,6 +8,7 @@ import {
   readHostProxyInfo,
 } from "./client/desktop";
 import { ClientBridgePanel } from "./client/panel";
+import { subscribeUserActivity } from "./client/web";
 
 export default function contribute(client: PluginClientContext) {
   // 插件安装在自己的 host 上；hosts.list().self 就是本 daemon 的 serverId，
@@ -33,6 +34,7 @@ export default function contribute(client: PluginClientContext) {
       const serverId = await readServerId();
       return serverId ? readHostProxyInfo(serverId) : null;
     },
+    subscribeActivity: subscribeUserActivity,
     fetch: (input, init) => fetch(input, init),
   });
   const removePanel = client.addWorkspacePanel({
