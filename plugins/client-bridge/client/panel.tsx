@@ -6,7 +6,6 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   clientLinkSnapshot,
   targetLabel,
-  type ClientEntry,
   type RecentTunnel,
 } from "../shared/link";
 import { getBridgeState, subscribeBridge, type BridgeState } from "./controller";
@@ -24,13 +23,21 @@ function startCommand(platform: string | null): string {
   return `curl -fsSL ${START_HELPER_BASE}/start-helper.sh | sh`;
 }
 
-function formatTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  const pad = (value: number) => String(value).padStart(2, "0");
+const pad = (value: number) => String(value).padStart(2, "0");
+
+function formatDate(date: Date): string {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(
     date.getMinutes(),
   )}:${pad(date.getSeconds())}`;
+}
+
+function formatTime(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : formatDate(date);
+}
+
+function formatMillis(ms: number): string {
+  return formatDate(new Date(ms));
 }
 
 function helperHeadline(state: BridgeState): string {
@@ -54,10 +61,6 @@ function outcomeLabel(outcome: RecentTunnel["outcome"]): string {
     case "failed":
       return "失败";
   }
-}
-
-function clientLabel(client: ClientEntry): string {
-  return `${client.clientId} · ${client.platform} · helper ${client.helperVersion}`;
 }
 
 export function ClientBridgePanel({
@@ -93,12 +96,20 @@ export function ClientBridgePanel({
         padding: layout.compact ? 16 : 24,
         gap: layout.compact ? 14 : 18,
       },
+      group: {
+        gap: layout.compact ? 10 : 14,
+      },
       section: {
         gap: 6,
       },
       title: {
         color: theme.colors.foreground,
         fontSize: 16,
+        fontWeight: "600" as const,
+      },
+      groupTitle: {
+        color: theme.colors.foreground,
+        fontSize: 15,
         fontWeight: "600" as const,
       },
       text: {
@@ -153,10 +164,17 @@ export function ClientBridgePanel({
   const headlineStyle =
     tone === "ready" ? styles.success : tone === "unsupported" ? styles.muted : styles.warning;
   const snapshot = snapshotQuery.data ?? null;
-  const clients = snapshot?.clients ?? bridge.clients;
-  const activeClientId = snapshot?.activeClientId ?? bridge.activeClientId;
+  // live 状态随 status 事件更新，lastInteractionAt 比轮询快照及时；没有 live client 时用快照。
+  const useLive = bridge.clients.length > 0;
+  const clients = useLive ? bridge.clients : (snapshot?.clients ?? []);
+  const activeClientId = useLive
+    ? bridge.activeClientId
+    : (snapshot?.activeClientId ?? null);
   const recentTunnels = snapshot?.recentTunnels ?? [];
   const servicePath = snapshot?.servicePath ?? null;
+  const localHelperId = bridge.helper?.helperId ?? null;
+  const localRegistered =
+    localHelperId !== null && clients.some((client) => client.clientId === localHelperId);
   const platform = desktopBridgePlatform();
   const canStartHelper = desktopBridgeAvailable();
 
@@ -165,151 +183,198 @@ export function ClientBridgePanel({
       <View style={styles.section}>
         <Text style={styles.title}>Client Bridge</Text>
         <Text style={styles.muted}>
-          给 daemon 插件提供到桌面客户端所在机器 tcp/pipe/unix 资源的通用字节通道。其他插件通过
-          daemon 本机的 link service 发起连接。helper 不随插件自动启动。
+          给 daemon 插件提供到桌面客户端所在机器 tcp/pipe/unix 资源的通用字节通道。上半部分是本机
+          helper，下半部分是 daemon 端状态；helper 不随插件自动启动。
         </Text>
       </View>
 
-      <View style={styles.section}>
-        <Text style={styles.rowTitle}>helper</Text>
-        <View style={styles.card}>
-          <Text style={headlineStyle} selectable>
-            {helperHeadline(bridge)}
-          </Text>
-          {bridge.helper ? (
-            <>
-              <Text style={styles.text} selectable>
-                端口 {bridge.helper.port} · PID {bridge.helper.pid} · 版本 {bridge.helper.version}
-              </Text>
-              <Text style={styles.muted} selectable>
-                启动时间 {formatTime(bridge.helper.startedAt)}
-              </Text>
-            </>
-          ) : null}
-          {bridge.problem ? (
-            <Text style={styles.danger} selectable>
-              {bridge.problem}
-            </Text>
-          ) : null}
-          <Text style={styles.muted} selectable>
-            订阅状态：{bridge.subscribed ? "已注册到 daemon" : "未注册"}
-          </Text>
-        </View>
-      </View>
+      <View style={styles.group}>
+        <Text style={styles.groupTitle}>本机 helper</Text>
 
-      <View style={styles.section}>
-        <Text style={styles.rowTitle}>host 代理</Text>
-        <View style={styles.card}>
-          <Text style={styles.text} selectable>
-            {hostProxyQuery.data?.socksPort
-              ? `SOCKS5 127.0.0.1:${hostProxyQuery.data.socksPort}`
-              : "未初始化"}
-          </Text>
-          {hostProxyQuery.data?.status ? (
-            <Text style={styles.muted} selectable>
-              状态：{hostProxyQuery.data.status}
-            </Text>
-          ) : null}
-          {hostProxyQuery.data?.error ? (
-            <Text style={styles.danger} selectable>
-              错误：{hostProxyQuery.data.error}
-            </Text>
-          ) : null}
-          <Text style={styles.muted}>
-            远程 daemon 的 tunnel 经这个本地 SOCKS5 回连 daemon 的 loopback；同机部署不需要。
-          </Text>
-          {hostProxyQuery.data?.socksPort ? null : (
-            <>
-              {hostProxyQuery.data?.status ? null : (
-                <Text style={styles.muted} selectable>
-                  桌面端尚未为该 host 建立代理。
-                </Text>
-              )}
-              {navigation?.openBrowser ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="打开内置浏览器并初始化 host 代理"
-                  style={styles.button}
-                  onPress={() =>
-                    navigation.openBrowser?.({
-                      url: "https://paseo.sh/",
-                      workspaceId,
-                      serverId: host.id,
-                    })
-                  }
-                >
-                  <Text style={styles.text}>打开内置浏览器初始化</Text>
-                </Pressable>
-              ) : null}
-            </>
-          )}
-        </View>
-      </View>
-
-      {bridge.phase !== "ready" && canStartHelper ? (
         <View style={styles.section}>
-          <Text style={styles.rowTitle}>启动 helper</Text>
-          <Text style={styles.muted}>
-            {platform === "win32"
-              ? "在桌面客户端所在机器打开 PowerShell 执行；start 在后台运行，关闭窗口不会停止 helper，需要停止时用启动脚本的 stop 动作。"
-              : "在桌面客户端所在机器打开终端执行；start 在前台运行，按 Ctrl+C 停止。"}
-            若设置了 PASEO_HOME，helper 和桌面应用必须使用同一个值。
-          </Text>
-          <Text style={styles.code} selectable>
-            {startCommand(platform)}
-          </Text>
-        </View>
-      ) : null}
-
-      <View style={styles.section}>
-        <Text style={styles.rowTitle}>活跃 client</Text>
-        <View style={styles.card}>
-          <Text style={styles.text} selectable>
-            {activeClientId ?? "没有已注册的 client"}
-          </Text>
-          <Text style={styles.muted} selectable>
-            link service：{servicePath ?? "插件 server 尚未提供"}
-          </Text>
-        </View>
-        {clients.map((client) => (
-          <View key={client.clientId} style={styles.card}>
-            <Text style={styles.text} selectable>
-              {clientLabel(client)}
+          <Text style={styles.rowTitle}>helper 状态</Text>
+          <View style={styles.card}>
+            <Text style={headlineStyle} selectable>
+              {helperHeadline(bridge)}
             </Text>
-            <Text style={styles.muted} selectable>
-              注册于 {formatTime(client.connectedAt)}
-              {client.clientId === activeClientId ? " · 活跃" : ""}
+            {bridge.helper ? (
+              <>
+                <Text style={styles.text} selectable>
+                  端口 {bridge.helper.port} · PID {bridge.helper.pid} · 版本{" "}
+                  {bridge.helper.version}
+                </Text>
+                <Text style={styles.muted} selectable>
+                  启动时间 {formatTime(bridge.helper.startedAt)}
+                </Text>
+                <Text style={styles.muted} selectable>
+                  helperId {bridge.helper.helperId}
+                </Text>
+              </>
+            ) : null}
+            {bridge.problem ? (
+              <Text style={styles.danger} selectable>
+                {bridge.problem}
+              </Text>
+            ) : null}
+          </View>
+        </View>
+
+        <View style={styles.section}>
+          <Text style={styles.rowTitle}>host 代理</Text>
+          <View style={styles.card}>
+            <Text style={styles.text} selectable>
+              {hostProxyQuery.data?.socksPort
+                ? `SOCKS5 127.0.0.1:${hostProxyQuery.data.socksPort}`
+                : "未初始化"}
+            </Text>
+            {hostProxyQuery.data?.status ? (
+              <Text style={styles.muted} selectable>
+                状态：{hostProxyQuery.data.status}
+              </Text>
+            ) : null}
+            {hostProxyQuery.data?.error ? (
+              <Text style={styles.danger} selectable>
+                错误：{hostProxyQuery.data.error}
+              </Text>
+            ) : null}
+            <Text style={styles.muted}>
+              远程 daemon 的 tunnel 经这个本地 SOCKS5 回连 daemon
+              的 loopback；同机部署不需要。
+            </Text>
+            {hostProxyQuery.data?.socksPort ? null : (
+              <>
+                {hostProxyQuery.data?.status ? null : (
+                  <Text style={styles.muted} selectable>
+                    桌面端尚未为该 host 建立代理。
+                  </Text>
+                )}
+                {navigation?.openBrowser ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="打开内置浏览器并初始化 host 代理"
+                    style={styles.button}
+                    onPress={() =>
+                      navigation.openBrowser?.({
+                        url: "https://paseo.sh/",
+                        workspaceId,
+                        serverId: host.id,
+                      })
+                    }
+                  >
+                    <Text style={styles.text}>打开内置浏览器初始化</Text>
+                  </Pressable>
+                ) : null}
+              </>
+            )}
+          </View>
+        </View>
+
+        {bridge.phase !== "ready" && canStartHelper ? (
+          <View style={styles.section}>
+            <Text style={styles.rowTitle}>启动 helper</Text>
+            <Text style={styles.muted}>
+              {platform === "win32"
+                ? "在桌面客户端所在机器打开 PowerShell 执行；start 在后台运行，关闭窗口不会停止 helper，需要停止时用启动脚本的 stop 动作。"
+                : "在桌面客户端所在机器打开终端执行；start 在前台运行，按 Ctrl+C 停止。"}
+              若设置了 PASEO_HOME，helper 和桌面应用必须使用同一个值。
+            </Text>
+            <Text style={styles.code} selectable>
+              {startCommand(platform)}
             </Text>
           </View>
-        ))}
+        ) : null}
       </View>
 
-      <View style={styles.section}>
-        <Text style={styles.rowTitle}>最近的 tunnel</Text>
-        {snapshotQuery.error ? (
-          <Text style={styles.danger} selectable>
-            无法读取 daemon 状态：{snapshotQuery.error.message}
+      <View style={styles.group}>
+        <Text style={styles.groupTitle}>daemon 端</Text>
+
+        <View style={styles.section}>
+          <Text style={styles.rowTitle}>link service 与活跃 client</Text>
+          <View style={styles.card}>
+            <Text style={styles.text} selectable>
+              link service：{servicePath ?? "插件 server 尚未提供"}
+            </Text>
+            <Text style={styles.text} selectable>
+              本机 helper：
+              {!bridge.helper
+                ? "未运行"
+                : localRegistered || bridge.subscribed
+                  ? "已注册为 client"
+                  : "未注册为 client"}
+            </Text>
+            <Text style={styles.text} selectable>
+              活跃 client：
+              {activeClientId
+                ? `${activeClientId}${activeClientId === localHelperId ? "（本机）" : ""}`
+                : "没有已注册的 client"}
+            </Text>
+            <Text style={styles.muted}>
+              活跃 client 由 daemon 按最后一次用户交互选择；没有任何交互记录时按最后订阅。
+            </Text>
+          </View>
+          {snapshotQuery.error ? (
+            <Text style={styles.danger} selectable>
+              无法读取 daemon 状态：{snapshotQuery.error.message}
+            </Text>
+          ) : null}
+        </View>
+
+        <View style={styles.section}>
+          <Text style={styles.rowTitle}>已注册 client</Text>
+          {clients.length === 0 ? (
+            <Text style={styles.muted}>没有已注册的 client。</Text>
+          ) : (
+            clients.map((client) => (
+              <View key={client.clientId} style={styles.card}>
+                <Text style={styles.text} selectable>
+                  {client.clientId}
+                  {client.clientId === localHelperId ? " · 本机" : ""}
+                  {client.clientId === activeClientId ? " · 活跃" : ""}
+                </Text>
+                <Text style={styles.muted} selectable>
+                  平台 {client.platform} · helper 版本 {client.helperVersion}
+                </Text>
+                <Text style={styles.muted} selectable>
+                  注册于 {formatTime(client.connectedAt)} · 最后交互{" "}
+                  {client.lastInteractionAt === null
+                    ? "尚无"
+                    : formatMillis(client.lastInteractionAt)}
+                </Text>
+              </View>
+            ))
+          )}
+        </View>
+
+        <View style={styles.section}>
+          <Text style={styles.rowTitle}>daemon 插件发起的 tunnel</Text>
+          <Text style={styles.muted}>
+            requestedBy 是 daemon 上发起 tunnel 的插件；clientId
+            是实际执行 tunnel 的 helper。
           </Text>
-        ) : null}
-        {recentTunnels.length === 0 ? (
-          <Text style={styles.muted}>还没有 tunnel 记录。</Text>
-        ) : (
-          recentTunnels.map((tunnel) => (
-            <View key={tunnel.requestId} style={styles.card}>
-              <Text style={styles.text} selectable>
-                {formatTime(tunnel.startedAt)} · {tunnel.requestedBy} ·{" "}
-                {targetLabel(tunnel.target)}
-              </Text>
-              <Text
-                style={tunnel.outcome === "failed" ? styles.danger : styles.muted}
-                selectable
-              >
-                {outcomeLabel(tunnel.outcome)} · client {tunnel.clientId}
-                {tunnel.error ? ` · ${tunnel.error}` : ""}
-              </Text>
-            </View>
-          ))
-        )}
+          {recentTunnels.length === 0 ? (
+            <Text style={styles.muted}>还没有 tunnel 记录。</Text>
+          ) : (
+            recentTunnels.map((tunnel) => (
+              <View key={tunnel.requestId} style={styles.card}>
+                <Text style={styles.text} selectable>
+                  {formatTime(tunnel.startedAt)} · {tunnel.requestedBy}
+                </Text>
+                <Text style={styles.muted} selectable>
+                  执行 client {tunnel.clientId}
+                  {tunnel.clientId === localHelperId ? "（本机）" : ""} · 目标{" "}
+                  {targetLabel(tunnel.target)}
+                </Text>
+                <Text
+                  style={tunnel.outcome === "failed" ? styles.danger : styles.muted}
+                  selectable
+                >
+                  {outcomeLabel(tunnel.outcome)}
+                  {tunnel.error ? ` · ${tunnel.error}` : ""}
+                </Text>
+              </View>
+            ))
+          )}
+        </View>
       </View>
     </ScrollView>
   );
