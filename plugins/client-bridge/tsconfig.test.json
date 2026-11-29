@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "noCheck": true,
+    "rootDir": ".",
+    "outDir": "test/.build",
+    "noEmit": false
+  },
+  "include": [
+    "shared/link.ts",
+    "server/link.ts",
+    "server/service.ts",
+    "server/socket.ts",
+    "server/paseo-home.ts",
+    "client/controller.ts"
+  ]
+}

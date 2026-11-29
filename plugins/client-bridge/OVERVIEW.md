@@ -1,0 +1,37 @@
+# client-bridge
+
+在 daemon 插件和 Paseo 桌面客户端所在机器之间建立通用字节通道。daemon 插件给出 `tcp`、`unix` 或 `pipe` 目标，本插件通过桌面客户端上的 helper 连接该目标，再把双端字节流交回调用方。
+
+## 做什么
+
+- daemon 侧提供本机 link service：其他 daemon 插件连接它，按 raw target 请求一条到客户端机器资源的通道
+- 插件 server 在 `127.0.0.1` 上常驻 TCP listener，每次转发生成一次性 ticket 和 32 字节 ack，和 helper 完成双向认证后原样转发字节
+- 桌面客户端侧的 helper 独立运行，监听 `127.0.0.1`，凭 `ready.json` 里的随机 token 鉴权，按插件给的 target 连接并转发
+- workspace 面板显示 helper 状态、link service 路径、已注册 client 和最近的 tunnel 审计
+
+## 工作方式
+
+helper 把端口、PID、token、稳定 helperId 和本机 ssh-agent 目标写进 `<PASEO_HOME>/client-helper/ready/ready.json`。桌面客户端通过 `<PASEO_HOME>/desktop-attachments/client-helper` 这个窄目录链接读取它，确认 `/health` 后以 helperId 作为 clientId 订阅 daemon。daemon 插件连接 `<PASEO_HOME>/client-bridge/link.sock`，写入 `{ target, requestedBy, clientId? }`；插件 server 为这次转发生成 ticket 和 ack，推给对应 client，helper 再回连 daemon listener、校验 ack、确认目标存活。
+
+`ready.json` 里的 `sshAgentTarget` 只是 helper 发现的本机 ssh-agent 目标，client-bridge 自己不使用；ssh-agent 转发在独立插件 [ssh-agent-bridge](../ssh-agent-bridge/OVERVIEW.md) 中实现。
+
+helper 不随插件自动启动，需要用户执行一键脚本并保持前台运行。脚本支持 `start`、`status`、`stop`、`restart`。
+
+## 使用前提
+
+- Paseo 0.18.0 或更高版本
+- 桌面客户端所在机器能找到 Paseo 或 Node，用来运行 helper
+- 自定义 `PASEO_HOME` 时，桌面应用和 helper 必须使用同一个值
+- daemon 与桌面客户端必须 localhost 互通
+
+## 安全边界
+
+helper 只监听 `127.0.0.1`，校验 Bearer token、`Host` 和 `Origin`，只连接插件给的 raw target，不执行命令，不提供关闭接口。link service 只接受本机同用户连接，socket 目录拒绝符号链接。token 不进入日志、审计事件或面板。同用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service，这是当前接受的边界；安全模型假定 Paseo 插件可信。
+
+## 限制
+
+- 只在 Paseo 桌面客户端里工作
+- daemon 与桌面客户端必须 localhost 互通；远程 daemon 需要额外中继，当前未实现
+- 同一 daemon 可以注册多个 helper；不带 clientId 的请求交给最后订阅的 client，带 clientId 的请求只交给对应 helper
+- 本插件只提供通道原语，不包含具体适配。ssh-agent 适配见 ssh-agent-bridge；Playwright 和 VS Code 适配不在本轮范围内
+- 依赖 Paseo 桌面客户端的私有桥命令 `desktop_daemon_status` 和 `read_file_base64`，Paseo 升级后需要复核

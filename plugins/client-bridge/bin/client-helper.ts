@@ -1,0 +1,1073 @@
+// Paseo client helper：在桌面客户端所在机器上运行，把 daemon 的 tunnel 请求
+// 连接到本机的 tcp/pipe/unix 目标（本轮用于 ssh-agent），并管理自己的
+// start/status/stop/restart 生命周期。只监听 127.0.0.1，使用 ready.json 里的
+// 随机 token 鉴权；不执行命令，不提供关闭接口。
+//
+// 本文件用 tsconfig.helper.json 编译成 CommonJS 并改名为 client-helper.cjs。
+// 平台启动脚本只负责下载和运行 client-helper.cjs，不重复这里的逻辑。
+
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
+import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+
+// 与 shared/link.ts 的 HELPER_PROTOCOL_VERSION 保持一致；helper 单独编译，测试会校验两者相等。
+const HELPER_VERSION = 3;
+const BODY_LIMIT = 16 * 1024;
+const TARGET_CONNECT_TIMEOUT_MS = 5_000;
+const DAEMON_CONNECT_TIMEOUT_MS = 5_000;
+const ACK_TIMEOUT_MS = 2_000;
+const HEALTH_TIMEOUT_MS = 1_500;
+const STOP_TIMEOUT_MS = 5_000;
+const KILL_TIMEOUT_MS = 2_000;
+const TOKEN_BYTES = 32;
+const HELPER_ID_BYTES = 16;
+// helper 确认 ack 和目标都还活着之后写给 daemon 的 1 字节；daemon 收到它才认为握手完成。
+const DAEMON_CONFIRM_BYTE = 0x01;
+const SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const HELPER_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{12}$/;
+
+type ClientTarget =
+  | { kind: "tcp"; host: string; port: number }
+  | { kind: "pipe"; path: string }
+  | { kind: "unix"; path: string };
+
+interface HelperReady {
+  version: number;
+  port: number;
+  pid: number;
+  token: string;
+  // 旧版 ready.json 没有 helperId；start/stop/status 仍要能处理这种记录。
+  helperId: string | null;
+  sshAgentTarget: ClientTarget | null;
+  startedAt: string;
+}
+
+interface HelperPaths {
+  paseoHome: string;
+  helperHome: string;
+  idFile: string;
+  readyDir: string;
+  readyFile: string;
+}
+
+type Action = "start" | "status" | "stop" | "restart";
+
+// 进程退出时集中销毁；HTTP 连接和 tunnel 两端都登记在这里。
+const openSockets = new Set<net.Socket>();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function errorCode(error: unknown): string | null {
+  return isRecord(error) && typeof error.code === "string" ? error.code : null;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function expandHomeDir(input: string): string {
+  // 与 Paseo 的 resolvePaseoHome 保持一致
+  if (input.startsWith("~/")) return path.join(os.homedir(), input.slice(2));
+  if (input === "~") return os.homedir();
+  return input;
+}
+
+function resolvePaseoHome(env: NodeJS.ProcessEnv): string {
+  // 与 Paseo 的 resolvePaseoHome 保持一致
+  return path.resolve(expandHomeDir(env.PASEO_HOME ?? "~/.paseo"));
+}
+
+function resolveHelperPaths(env: NodeJS.ProcessEnv): HelperPaths {
+  const paseoHome = resolvePaseoHome(env);
+  const helperHome = path.join(paseoHome, "client-helper");
+  const readyDir = path.join(helperHome, "ready");
+  return {
+    paseoHome,
+    helperHome,
+    idFile: path.join(helperHome, "id"),
+    readyDir,
+    readyFile: path.join(readyDir, "ready.json"),
+  };
+}
+
+function ensurePrivateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Windows 上 chmod 基本无效，忽略即可
+  }
+}
+
+/**
+ * helperId 是同一 Paseo home 下稳定的随机标识，首次启动时生成，之后一直复用。
+ * 它不含用户信息；多个插件客户端用同一个 ID 在 daemon 上认出同一个 helper。
+ */
+function readHelperId(file: string): string | null {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, "utf8").trim();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return null;
+    throw error;
+  }
+  if (!HELPER_ID_PATTERN.test(raw)) {
+    throw new Error(`${file} 内容不是有效的 helper id`);
+  }
+  return raw;
+}
+
+function loadOrCreateHelperId(paths: HelperPaths): string {
+  const existing = readHelperId(paths.idFile);
+  if (existing) return existing;
+  const id = crypto.randomBytes(HELPER_ID_BYTES).toString("base64url");
+  // 先写临时文件再 rename，避免进程在写 id 的瞬间退出后留下半截内容。
+  // 创建过程在 start.lock 里，正常不会有第二个实例同时写。
+  const tempFile = `${paths.idFile}.tmp`;
+  try {
+    fs.writeFileSync(tempFile, id, { mode: 0o600 });
+    fs.renameSync(tempFile, paths.idFile);
+  } catch (error) {
+    try {
+      fs.rmSync(tempFile, { force: true });
+    } catch {
+      // 忽略清理失败
+    }
+    throw error;
+  }
+  try {
+    fs.chmodSync(paths.idFile, 0o600);
+  } catch {
+    // Windows 上忽略
+  }
+  return id;
+}
+
+function readLockPid(file: string): number | null {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, "utf8").trim();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return null;
+    throw error;
+  }
+  const pid = Number(raw);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+/** 用 wx 独占创建启动锁；文件已存在时返回 false，由调用方判断是不是残留锁。 */
+function tryCreateStartLock(file: string): boolean {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, "wx", 0o600);
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") return false;
+    throw error;
+  }
+  try {
+    fs.writeFileSync(fd, String(process.pid));
+  } catch (error) {
+    fs.closeSync(fd);
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      // 清理失败只影响下一次启动，交给残留锁逻辑处理
+    }
+    throw error;
+  }
+  fs.closeSync(fd);
+  return true;
+}
+
+function releaseStartLock(file: string): void {
+  try {
+    // 锁可能已经因为异常被别的实例替换，只删除仍属于当前进程的那份。
+    if (readLockPid(file) !== process.pid) return;
+    fs.unlinkSync(file);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
+/**
+ * 启动锁只覆盖“检查旧实例到写出 ready”这段窗口。正常运行时锁已经释放，
+ * 所以后启动的进程仍会通过 /health 得到 already running，而不是被锁挡住。
+ */
+function acquireStartLock(paths: HelperPaths): () => void {
+  const file = path.join(paths.readyDir, "start.lock");
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (tryCreateStartLock(file)) return () => releaseStartLock(file);
+    const pid = readLockPid(file);
+    if (pid !== null && pid !== process.pid && isProcessAlive(pid)) {
+      throw new Error(`另一个 client-helper 正在启动（pid ${pid}），请稍后再试`);
+    }
+    try {
+      fs.unlinkSync(file);
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+    }
+  }
+  throw new Error(`无法取得启动锁：${file}`);
+}
+
+function normalizeLinkTarget(value: string): string {
+  let target = value;
+  if (target.startsWith("\\\\?\\UNC\\")) target = `\\\\${target.slice(8)}`;
+  else if (target.startsWith("\\\\?\\")) target = target.slice(4);
+  return path.resolve(target);
+}
+
+function samePath(a: string, b: string): boolean {
+  const left = normalizeLinkTarget(a);
+  const right = normalizeLinkTarget(b);
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+/**
+ * 在 desktop-attachments 下放一个窄目录链接，只把 ready 目录暴露给插件：
+ * - Windows 用 junction，创建目录链接不需要 SeCreateSymbolicLinkPrivilege；
+ * - macOS/Linux 用普通目录符号链接。
+ * 已存在的链接必须指向 ready 目录，否则报错退出，绝不自动删除未知文件。
+ */
+function ensureReadyLink(paseoHome: string, readyDir: string): void {
+  const attachmentsDir = path.join(paseoHome, "desktop-attachments");
+  fs.mkdirSync(attachmentsDir, { recursive: true });
+  const linkPath = path.join(attachmentsDir, "client-helper");
+
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.lstatSync(linkPath);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+
+  if (stat) {
+    if (!stat.isSymbolicLink()) {
+      throw new Error(
+        `${linkPath} 已存在且不是符号链接，helper 不会自动删除它；请确认后手动移走`,
+      );
+    }
+    const actual = fs.readlinkSync(linkPath);
+    if (!samePath(actual, readyDir)) {
+      throw new Error(
+        `${linkPath} 指向 ${actual}，不是 ${readyDir}；helper 不会自动覆盖，请确认后手动处理`,
+      );
+    }
+    return;
+  }
+
+  fs.symlinkSync(readyDir, linkPath, process.platform === "win32" ? "junction" : "dir");
+}
+
+function resolveSshAgentTarget(): ClientTarget | null {
+  const socketPath = process.env.SSH_AUTH_SOCK;
+  if (typeof socketPath === "string" && socketPath.length > 0) {
+    return { kind: "unix", path: socketPath };
+  }
+  if (process.platform === "win32") {
+    return { kind: "pipe", path: "\\\\.\\pipe\\openssh-ssh-agent" };
+  }
+  return null;
+}
+
+function labelTarget(target: ClientTarget | null): string {
+  if (!target) return "none";
+  return target.kind === "tcp" ? `${target.host}:${target.port}` : target.path;
+}
+
+function parseTarget(value: unknown): ClientTarget {
+  if (!isRecord(value)) throw new Error("target 缺失");
+  if (value.kind === "tcp") {
+    if (typeof value.host !== "string" || value.host.length === 0) {
+      throw new Error("target.host 无效");
+    }
+    if (!Number.isInteger(value.port) || (value.port as number) < 1 || (value.port as number) > 65535) {
+      throw new Error("target.port 无效");
+    }
+    return { kind: "tcp", host: value.host, port: value.port as number };
+  }
+  if (value.kind === "pipe" || value.kind === "unix") {
+    if (typeof value.path !== "string" || value.path.length === 0) {
+      throw new Error("target.path 无效");
+    }
+    return { kind: value.kind, path: value.path };
+  }
+  throw new Error("target.kind 不支持");
+}
+
+interface TunnelInput {
+  target: ClientTarget;
+  port: number;
+  requestIdBytes: Buffer;
+  ticketBytes: Buffer;
+  ackBytes: Buffer;
+  requestedBy: string;
+}
+
+function parseTunnelInput(value: unknown): TunnelInput {
+  if (!isRecord(value)) throw new Error("请求体必须是对象");
+  const target = parseTarget(value.target);
+  if (!Number.isInteger(value.port) || (value.port as number) < 1 || (value.port as number) > 65535) {
+    throw new Error("port 无效");
+  }
+  if (typeof value.requestId !== "string" || !REQUEST_ID_PATTERN.test(value.requestId)) {
+    throw new Error("requestId 无效");
+  }
+  if (typeof value.ticket !== "string" || !SECRET_PATTERN.test(value.ticket)) {
+    throw new Error("ticket 无效");
+  }
+  if (typeof value.ack !== "string" || !SECRET_PATTERN.test(value.ack)) {
+    throw new Error("ack 无效");
+  }
+  const requestIdBytes = Buffer.from(value.requestId, "base64url");
+  const ticketBytes = Buffer.from(value.ticket, "base64url");
+  const ackBytes = Buffer.from(value.ack, "base64url");
+  if (requestIdBytes.length !== 9) throw new Error("requestId 长度无效");
+  if (ticketBytes.length !== TOKEN_BYTES) throw new Error("ticket 长度无效");
+  if (ackBytes.length !== TOKEN_BYTES) throw new Error("ack 长度无效");
+  const requestedBy =
+    typeof value.requestedBy === "string" && value.requestedBy.trim().length > 0
+      ? value.requestedBy.trim().slice(0, 200)
+      : "unknown";
+  return {
+    target,
+    port: value.port as number,
+    requestIdBytes,
+    ticketBytes,
+    ackBytes,
+    requestedBy,
+  };
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let size = 0;
+    const chunks: Buffer[] = [];
+    const finish = (fn: (value: unknown) => void, value: unknown): void => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+    req.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > BODY_LIMIT) {
+        finish(reject, new Error("请求体过大"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      try {
+        finish(resolve, JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown);
+      } catch {
+        finish(reject, new Error("请求体不是合法 JSON"));
+      }
+    });
+    req.on("error", (error) => finish(reject, error));
+  });
+}
+
+function connectSocket(options: net.NetConnectOpts, timeoutMs: number): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    // 半关闭必须保留：ssh 客户端可能只关闭写端，还要继续读 agent 的回复。
+    const socket = net.createConnection({ ...options, allowHalfOpen: true });
+    openSockets.add(socket);
+    socket.once("close", () => openSockets.delete(socket));
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(new Error("连接超时"));
+    }, timeoutMs);
+    socket.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    socket.once("connect", () => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      socket.setNoDelay(true);
+      // 交接给 tunnel 之前先兜住错误，避免没有 listener 时进程崩溃。
+      socket.on("error", () => {});
+      resolve(socket);
+    });
+  });
+}
+
+/** 读取固定长度的握手回复；多读到的字节留给后续转发。 */
+function readExact(socket: net.Socket, length: number, timeoutMs: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let buffered = Buffer.alloc(0);
+    let settled = false;
+    const timer = setTimeout(() => {
+      socket.destroy();
+      fail(new Error("等待 daemon 确认超时"));
+    }, timeoutMs);
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      socket.off("data", onData);
+      socket.off("close", onClose);
+      socket.off("error", onError);
+    };
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onData = (chunk: Buffer): void => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (buffered.length < length || settled) return;
+      settled = true;
+      cleanup();
+      const value = buffered.subarray(0, length);
+      const extra = buffered.subarray(length);
+      socket.pause();
+      if (extra.length > 0) socket.unshift(extra);
+      resolve(value);
+    };
+    const onClose = (): void => fail(new Error("daemon 连接已关闭"));
+    const onError = (error: Error): void => fail(error);
+    socket.on("data", onData);
+    socket.once("close", onClose);
+    socket.once("error", onError);
+  });
+}
+
+function pipeTunnel(left: net.Socket, right: net.Socket): void {
+  left.pipe(right);
+  right.pipe(left);
+  const destroyBoth = (): void => {
+    left.destroy();
+    right.destroy();
+  };
+  left.on("error", destroyBoth);
+  right.on("error", destroyBoth);
+  left.on("close", () => right.destroy());
+  right.on("close", () => left.destroy());
+}
+
+function readReadyFile(file: string): HelperReady | null {
+  try {
+    const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!isRecord(value)) return null;
+    const { version, port, pid, token, startedAt } = value;
+    if (typeof version !== "number" || !Number.isInteger(version) || version <= 0) return null;
+    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
+    if (typeof token !== "string" || token.length < 32) return null;
+    let helperId: string | null = null;
+    if (value.helperId !== null && value.helperId !== undefined) {
+      if (typeof value.helperId !== "string" || !HELPER_ID_PATTERN.test(value.helperId)) {
+        return null;
+      }
+      helperId = value.helperId;
+    }
+    if (typeof startedAt !== "string") return null;
+    let sshAgentTarget: ClientTarget | null = null;
+    if (value.sshAgentTarget !== null && value.sshAgentTarget !== undefined) {
+      try {
+        sshAgentTarget = parseTarget(value.sshAgentTarget);
+      } catch {
+        return null;
+      }
+    }
+    return { version, port, pid, token, helperId, sshAgentTarget, startedAt };
+  } catch {
+    return null;
+  }
+}
+
+interface HelperHealth {
+  pid: number;
+  version: number;
+}
+
+function checkHealth(
+  ready: HelperReady,
+  timeoutMs = HEALTH_TIMEOUT_MS,
+): Promise<HelperHealth | null> {
+  return new Promise((resolve) => {
+    const request = http.get(
+      {
+        host: "127.0.0.1",
+        port: ready.port,
+        path: "/health",
+        headers: { Authorization: `Bearer ${ready.token}` },
+        timeout: timeoutMs,
+      },
+      (response) => {
+        if (response.statusCode !== 200) {
+          response.resume();
+          resolve(null);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let size = 0;
+        response.on("data", (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > BODY_LIMIT) {
+            response.destroy();
+            resolve(null);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on("error", () => resolve(null));
+        response.on("end", () => {
+          try {
+            const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (
+              !isRecord(body) ||
+              body.ok !== true ||
+              !Number.isInteger(body.pid) ||
+              (body.pid as number) <= 0
+            ) {
+              resolve(null);
+              return;
+            }
+            resolve({
+              pid: body.pid as number,
+              version: typeof body.version === "number" ? body.version : 0,
+            });
+          } catch {
+            resolve(null);
+          }
+        });
+      },
+    );
+    request.on("timeout", () => {
+      request.destroy();
+      resolve(null);
+    });
+    request.on("error", () => resolve(null));
+  });
+}
+
+function isZombie(pid: number): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    // /proc/<pid>/stat 的 comm 字段可能包含空格和右括号，从最后一个 ") " 之后取状态字符。
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closing = stat.lastIndexOf(")");
+    return closing !== -1 && stat[closing + 2] === "Z";
+  } catch {
+    return false;
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    // EPERM 说明进程存在，只是当前用户没有权限给它发信号。
+    return errorCode(error) === "EPERM";
+  }
+  // 已经退出但父进程还没回收的进程也是僵尸，不能当成还在运行。
+  return !isZombie(pid);
+}
+
+async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) return true;
+    await delay(150);
+  }
+  return !isProcessAlive(pid);
+}
+
+function sendSignal(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(pid, signal);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ESRCH") return false;
+    throw error;
+  }
+}
+
+/** 只在 ready.json 仍记录这个 pid 时删除，避免误删新 helper 写的 ready。 */
+function removeReadyFile(file: string, pid: number): void {
+  const current = readReadyFile(file);
+  if (current && current.pid !== pid) return;
+  try {
+    fs.unlinkSync(file);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
+function resolveAction(argv: string[]): Action {
+  const raw = argv[2] ?? "start";
+  const action = raw.trim();
+  if (action === "start" || action === "status" || action === "stop" || action === "restart") {
+    return action;
+  }
+  throw new Error(`未知动作：${raw}。可用动作：start、status、stop、restart`);
+}
+
+async function showStatus(paths: HelperPaths): Promise<void> {
+  const ready = readReadyFile(paths.readyFile);
+  if (!ready) {
+    console.log("[client-helper] stopped：没有 ready.json");
+    return;
+  }
+  const health = await checkHealth(ready);
+  const alive = isProcessAlive(ready.pid);
+  console.log(`[client-helper] ${health ? "running" : "not responding"}`);
+  console.log(`  pid：${ready.pid}`);
+  console.log(`  端口：${ready.port}`);
+  console.log(`  版本：${ready.version}`);
+  console.log(`  启动时间：${ready.startedAt}`);
+  console.log(`  ssh-agent：${labelTarget(ready.sshAgentTarget)}`);
+  if (!health) {
+    console.log(
+      alive
+        ? "  /health 无响应。stop 只会清理 ready.json，不会结束进程；请回到 helper 窗口按 Ctrl+C，或手动结束该进程。"
+        : "  ready.json 是残留记录，可以运行 start 或 stop 清理。",
+    );
+  }
+}
+
+async function stopHelper(paths: HelperPaths): Promise<void> {
+  const ready = readReadyFile(paths.readyFile);
+  if (!ready) {
+    console.log("[client-helper] stopped：没有 ready.json");
+    return;
+  }
+  // 只有通过 token 鉴权的 /health 才能证明这个 PID 属于 helper。health 失败时
+  // 不能按 ready.json 里的 PID 发信号，否则 PID 被复用时可能结束无关进程。
+  const health = await checkHealth(ready);
+  if (!health) {
+    console.log(
+      `[client-helper] /health 无响应，按残留记录清理 ready.json，不结束进程 ${ready.pid}`,
+    );
+    removeReadyFile(paths.readyFile, ready.pid);
+    return;
+  }
+  if (!isProcessAlive(health.pid)) {
+    console.log(`[client-helper] 进程 ${health.pid} 已经退出，清理残留的 ready.json`);
+    removeReadyFile(paths.readyFile, ready.pid);
+    return;
+  }
+  if (!sendSignal(health.pid, "SIGTERM")) {
+    console.log(`[client-helper] 进程 ${health.pid} 已经退出`);
+    removeReadyFile(paths.readyFile, ready.pid);
+    return;
+  }
+  if (!(await waitForExit(health.pid, STOP_TIMEOUT_MS))) {
+    console.log(`[client-helper] 进程 ${health.pid} 没有在 ${STOP_TIMEOUT_MS}ms 内退出，强制结束`);
+    sendSignal(health.pid, "SIGKILL");
+    if (!(await waitForExit(health.pid, KILL_TIMEOUT_MS))) {
+      throw new Error(`无法停止进程 ${health.pid}`);
+    }
+  }
+  // Windows 上 process.kill 直接终止进程，不会触发 helper 的 exit 清理，
+  // 因此无论哪种平台都由 stop 负责清掉残留的 ready.json。
+  removeReadyFile(paths.readyFile, ready.pid);
+  console.log(`[client-helper] 已停止：pid ${health.pid}`);
+}
+
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  payload: unknown,
+  origin: string | null,
+): void {
+  const body = JSON.stringify(payload);
+  const headers: http.OutgoingHttpHeaders = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  };
+  if (origin) {
+    headers["Access-Control-Allow-Origin"] = origin;
+    headers.Vary = "Origin";
+  }
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+function resolveOrigin(req: http.IncomingMessage): { allowed: boolean; origin: string | null } {
+  const origin = req.headers.origin;
+  if (origin === undefined) return { allowed: true, origin: null };
+  if (origin === "paseo://app") return { allowed: true, origin };
+  try {
+    const url = new URL(origin);
+    if (
+      url.protocol === "http:" &&
+      (url.hostname === "localhost" || url.hostname === "127.0.0.1")
+    ) {
+      return { allowed: true, origin };
+    }
+  } catch {
+    // 非法 Origin 按不允许处理
+  }
+  return { allowed: false, origin: null };
+}
+
+async function startHelper(paths: HelperPaths): Promise<void> {
+  ensurePrivateDir(paths.helperHome);
+  ensurePrivateDir(paths.readyDir);
+  ensureReadyLink(paths.paseoHome, paths.readyDir);
+
+  // 两个 start 同时执行时，不能都通过 health 检查后各自写 ready.json。
+  const releaseStartLock = acquireStartLock(paths);
+  let lockHeld = true;
+  const releaseLock = (): void => {
+    if (!lockHeld) return;
+    lockHeld = false;
+    try {
+      releaseStartLock();
+    } catch (error) {
+      // 释放失败不能拖垮退出清理；残留锁会在下一次 start 时按 PID 判断后清掉。
+      console.error(`[client-helper] 释放启动锁失败：${errorMessage(error)}`);
+    }
+  };
+
+  // 单实例判断：同一 Paseo home 已经有健康实例时不再启动第二个，避免抢 ready.json。
+  // health 失败的记录不再相信其中的 PID：直接按残留记录清理后继续启动。
+  const existing = readReadyFile(paths.readyFile);
+  if (existing) {
+    if (await checkHealth(existing)) {
+      console.log(
+        `[client-helper] already running：pid ${existing.pid}，端口 ${existing.port}，版本 ${existing.version}`,
+      );
+      if (!existing.helperId) {
+        console.log("  这是旧版 helper 的 ready.json，运行 restart 可以替换成当前版本");
+      }
+      releaseLock();
+      return;
+    }
+    console.log(`[client-helper] 清理 pid ${existing.pid} 残留的 ready.json`);
+    removeReadyFile(paths.readyFile, existing.pid);
+  }
+
+  const helperId = loadOrCreateHelperId(paths);
+  const token = crypto.randomBytes(TOKEN_BYTES).toString("base64url");
+  const tokenBuffer = Buffer.from(token, "utf8");
+  const sshAgentTarget = resolveSshAgentTarget();
+
+  let server: http.Server | null = null;
+  let listenPort: number | null = null;
+  let cleanedUp = false;
+
+  function cleanup(): void {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    releaseLock();
+    try {
+      if (server) server.close();
+    } catch {
+      // 进程退出阶段忽略关闭错误
+    }
+    for (const socket of openSockets) socket.destroy();
+    openSockets.clear();
+    try {
+      const current = readReadyFile(paths.readyFile);
+      // 只删除自己写的 ready，避免后启动的 helper 被先退出的实例误删。
+      if (current && current.pid === process.pid && current.token === token) {
+        fs.unlinkSync(paths.readyFile);
+      }
+    } catch {
+      // ready 不存在或已经被别的实例覆盖时保持现状
+    }
+  }
+
+  function hostAllowed(req: http.IncomingMessage): boolean {
+    if (listenPort === null) return false;
+    const host = req.headers.host;
+    return host === `127.0.0.1:${listenPort}` || host === `localhost:${listenPort}`;
+  }
+
+  function authorized(req: http.IncomingMessage): boolean {
+    const header = req.headers.authorization;
+    if (typeof header !== "string" || !header.startsWith("Bearer ")) return false;
+    const provided = Buffer.from(header.slice("Bearer ".length), "utf8");
+    if (provided.length !== tokenBuffer.length) return false;
+    return crypto.timingSafeEqual(provided, tokenBuffer);
+  }
+
+  function sendPreflight(req: http.IncomingMessage, res: http.ServerResponse, origin: string | null): void {
+    const headers: http.OutgoingHttpHeaders = {
+      "Access-Control-Max-Age": "600",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "authorization, content-type",
+    };
+    if (origin) {
+      headers["Access-Control-Allow-Origin"] = origin;
+      headers.Vary = "Origin";
+    }
+    if (req.headers["access-control-request-private-network"] === "true") {
+      headers["Access-Control-Allow-Private-Network"] = "true";
+    }
+    res.writeHead(204, headers);
+    res.end();
+  }
+
+  async function handleTunnel(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    origin: string | null,
+  ): Promise<void> {
+    let input: TunnelInput;
+    try {
+      input = parseTunnelInput(await readJsonBody(req));
+    } catch (error) {
+      sendJson(res, 400, { error: errorMessage(error) }, origin);
+      return;
+    }
+
+    let targetSocket: net.Socket;
+    try {
+      const options: net.NetConnectOpts =
+        input.target.kind === "tcp"
+          ? { host: input.target.host, port: input.target.port }
+          : { path: input.target.path };
+      targetSocket = await connectSocket(options, TARGET_CONNECT_TIMEOUT_MS);
+    } catch (error) {
+      console.error(`[client-helper] 连接目标失败：${errorMessage(error)}`);
+      sendJson(res, 502, { error: `无法连接目标：${errorMessage(error)}` }, origin);
+      return;
+    }
+
+    let daemonSocket: net.Socket;
+    try {
+      daemonSocket = await connectSocket(
+        { host: "127.0.0.1", port: input.port },
+        DAEMON_CONNECT_TIMEOUT_MS,
+      );
+    } catch (error) {
+      targetSocket.destroy();
+      sendJson(res, 502, { error: `无法连接 daemon：${errorMessage(error)}` }, origin);
+      return;
+    }
+
+    // ticket 让 daemon 确认 helper，ack 让 helper 确认对端确实是 daemon：
+    // ack 只经过可信的 Paseo 通道，127.0.0.1 上的其他监听者拿不到。
+    daemonSocket.write(input.ticketBytes);
+    try {
+      const received = await readExact(daemonSocket, TOKEN_BYTES, ACK_TIMEOUT_MS);
+      if (!crypto.timingSafeEqual(received, input.ackBytes)) {
+        throw new Error("daemon 确认不匹配");
+      }
+    } catch (error) {
+      daemonSocket.destroy();
+      targetSocket.destroy();
+      console.error(`[client-helper] 无法确认 daemon：${errorMessage(error)}`);
+      sendJson(res, 502, { error: `无法确认 daemon：${errorMessage(error)}` }, origin);
+      return;
+    }
+
+    // 目标在连 daemon 和等 ack 期间出错时已经被销毁，close 事件也在这时发过了，
+    // 之后再 pipeTunnel 不会关闭 daemon 一端，ssh 客户端会一直等下去。
+    if (targetSocket.destroyed) {
+      daemonSocket.destroy();
+      sendJson(res, 502, { error: "目标连接在握手期间已断开" }, origin);
+      return;
+    }
+    if (daemonSocket.destroyed) {
+      targetSocket.destroy();
+      sendJson(res, 502, { error: "daemon 连接在握手期间已断开" }, origin);
+      return;
+    }
+
+    // daemon 收到这个字节才把通道交给调用方。放在目标存活检查之后，
+    // 避免目标已断开时 daemon 仍返回成功、调用方来不及回退。
+    daemonSocket.write(Buffer.from([DAEMON_CONFIRM_BYTE]));
+    pipeTunnel(targetSocket, daemonSocket);
+    sendJson(res, 200, { ok: true }, origin);
+    console.log(
+      `[client-helper] tunnel ${input.requestedBy} -> ${labelTarget(input.target)} 已建立`,
+    );
+  }
+
+  async function handleRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    req.on("error", () => {});
+    res.on("error", () => {});
+    if (!hostAllowed(req)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    const originResult = resolveOrigin(req);
+    if (!originResult.allowed) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    const origin = originResult.origin;
+    if (req.method === "OPTIONS") {
+      sendPreflight(req, res, origin);
+      return;
+    }
+    if (!authorized(req)) {
+      sendJson(res, 401, { error: "unauthorized" }, origin);
+      return;
+    }
+
+    const url = new URL(req.url ?? "/", `http://127.0.0.1:${listenPort ?? 0}`);
+    if (req.method === "GET" && url.pathname === "/health") {
+      sendJson(
+        res,
+        200,
+        { ok: true, version: HELPER_VERSION, pid: process.pid, helperId, sshAgentTarget },
+        origin,
+      );
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/tunnel") {
+      await handleTunnel(req, res, origin);
+      return;
+    }
+    sendJson(res, 404, { error: "not found" }, origin);
+  }
+
+  server = http.createServer((req, res) => {
+    void handleRequest(req, res).catch((error) => {
+      console.error(`[client-helper] 请求处理失败：${errorMessage(error)}`);
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      try {
+        sendJson(res, 500, { error: "内部错误" }, null);
+      } catch {
+        res.destroy();
+      }
+    });
+  });
+  server.on("connection", (socket) => {
+    openSockets.add(socket);
+    socket.on("close", () => openSockets.delete(socket));
+  });
+  server.on("clientError", (_error, socket) => {
+    if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+  });
+  server.on("error", (error) => {
+    console.error(`[client-helper] HTTP server 错误：${errorMessage(error)}`);
+    cleanup();
+    process.exit(1);
+  });
+
+  server.listen(0, "127.0.0.1", () => {
+    if (!server) return;
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      console.error("[client-helper] 无法取得监听端口");
+      cleanup();
+      process.exit(1);
+      return;
+    }
+    const port = (address as AddressInfo).port;
+    listenPort = port;
+    const ready: HelperReady = {
+      version: HELPER_VERSION,
+      port,
+      pid: process.pid,
+      token,
+      helperId,
+      sshAgentTarget,
+      startedAt: new Date().toISOString(),
+    };
+    const tempFile = path.join(paths.readyDir, `.ready-${process.pid}-${Date.now()}.tmp`);
+    try {
+      fs.writeFileSync(tempFile, JSON.stringify(ready), { mode: 0o600 });
+      fs.renameSync(tempFile, paths.readyFile);
+      try {
+        fs.chmodSync(paths.readyFile, 0o600);
+      } catch {
+        // Windows 上忽略
+      }
+    } catch (error) {
+      try {
+        fs.rmSync(tempFile, { force: true });
+      } catch {
+        // 忽略清理失败
+      }
+      console.error(`[client-helper] 写入 ready.json 失败：${errorMessage(error)}`);
+      cleanup();
+      process.exit(1);
+      return;
+    }
+    // ready.json 已经可被发现，启动窗口结束；之后新启动的进程会走 already running。
+    releaseLock();
+    console.log(`[client-helper] 已就绪：http://127.0.0.1:${port}`);
+    console.log(`[client-helper] Paseo home：${paths.paseoHome}`);
+    console.log(`[client-helper] helper id：${helperId}`);
+    console.log(`[client-helper] ssh-agent 目标：${labelTarget(sshAgentTarget)}`);
+    console.log("[client-helper] 按 Ctrl+C 停止");
+  });
+
+  const shutdown = (): void => {
+    cleanup();
+    process.exit(0);
+  };
+  // SIGHUP 覆盖关闭终端和 Windows 关闭控制台窗口这几种前台退出方式；
+  // SIGBREAK 是 Windows 额外支持的控制台事件。
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.on("SIGHUP", shutdown);
+  process.on("SIGBREAK", shutdown);
+  process.on("exit", cleanup);
+  process.on("uncaughtException", (error) => {
+    console.error(`[client-helper] 未捕获异常：${errorMessage(error)}`);
+    cleanup();
+    process.exit(1);
+  });
+  process.on("unhandledRejection", (error) => {
+    console.error(`[client-helper] 未处理 rejection：${errorMessage(error)}`);
+    cleanup();
+    process.exit(1);
+  });
+}
+
+async function main(): Promise<void> {
+  const action = resolveAction(process.argv);
+  const paths = resolveHelperPaths(process.env);
+  switch (action) {
+    case "start":
+      await startHelper(paths);
+      return;
+    case "status":
+      await showStatus(paths);
+      return;
+    case "stop":
+      await stopHelper(paths);
+      return;
+    case "restart":
+      await stopHelper(paths);
+      await startHelper(paths);
+      return;
+  }
+}
+
+void main().catch((error) => {
+  console.error(`[client-helper] 执行失败：${errorMessage(error)}`);
+  process.exit(1);
+});

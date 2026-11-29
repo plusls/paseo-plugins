@@ -1,0 +1,400 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer, type Server, type Socket } from "node:net";
+import type { SubscriptionEvent } from "@getpaseo/plugin";
+import type {
+  PluginServerContext,
+  PluginSubscriptionContext,
+} from "@getpaseo/plugin/server";
+import {
+  clientLinkFail,
+  clientLinkSnapshot,
+  clientLinkSubscription,
+  type ClientEntry,
+  type ClientTarget,
+  type RecentTunnel,
+} from "../shared/link";
+
+type ClientLinkEvent = SubscriptionEvent<typeof clientLinkSubscription>;
+
+// 本机 helper 正常几十毫秒就能完成配对；客户端链路半开时不要让 ssh 等满 10 秒才回退。
+const TUNNEL_TIMEOUT_MS = 3_000;
+const RECENT_TUNNEL_LIMIT = 20;
+const TICKET_BYTES = 32;
+const ACK_BYTES = 32;
+const HELPER_CONFIRM_BYTES = 1;
+// helper 在 ack 校验通过且目标仍存活后写这个字节；含在 helper 单独编译的代码里。
+const HELPER_CONFIRM_BYTE = 0x01;
+
+interface Subscriber {
+  entry: ClientEntry;
+  // 订阅顺序决定活跃 client；重新订阅会拿到新的 sequence。
+  sequence: number;
+  signal: AbortSignal;
+  push: PluginSubscriptionContext<ClientLinkEvent>["push"];
+}
+
+interface PendingTunnel {
+  requestId: string;
+  ticket: string;
+  ticketBytes: Buffer;
+  ackBytes: Buffer;
+  target: ClientTarget;
+  clientId: string;
+  requestedBy: string;
+  audit: RecentTunnel;
+  settled: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  abortCleanup: (() => void) | null;
+  resolveRaw(socket: Socket): void;
+  rejectRaw(error: Error): void;
+}
+
+export interface ClientLinkConnectOptions {
+  signal?: AbortSignal;
+  clientId?: string;
+  requestedBy?: string;
+}
+
+export interface ClientLink {
+  /** 通过当前活跃 client 的 helper 建立到 target 的原始字节通道。 */
+  connect(target: ClientTarget, options?: ClientLinkConnectOptions): Promise<Socket>;
+  setServicePath(path: string | null): void;
+  close(): void;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function createClientLink(server: PluginServerContext): ClientLink {
+  const subscribers = new Map<string, Subscriber>();
+  const pendingByTicket = new Map<string, PendingTunnel>();
+  const pendingByRequest = new Map<string, PendingTunnel>();
+  const handshakeSockets = new Set<Socket>();
+  const recentTunnels: RecentTunnel[] = [];
+  let nextSequence = 1;
+  let tunnelServer: Server | null = null;
+  let startingServer: Server | null = null;
+  let rejectListenerStart: ((error: Error) => void) | null = null;
+  let servicePath: string | null = null;
+  let closed = false;
+
+  function activeSubscriber(): Subscriber | null {
+    let active: Subscriber | null = null;
+    for (const subscriber of subscribers.values()) {
+      if (!active || subscriber.sequence > active.sequence) active = subscriber;
+    }
+    return active;
+  }
+
+  function statusEvent(): ClientLinkEvent {
+    return {
+      type: "status",
+      activeClientId: activeSubscriber()?.entry.clientId ?? null,
+      clients: [...subscribers.values()].map((subscriber) => subscriber.entry),
+    };
+  }
+
+  function broadcastStatus(): void {
+    const event = statusEvent();
+    for (const subscriber of subscribers.values()) {
+      void subscriber.push(event).catch(() => {
+        // 订阅刚断开时 push 会失败；断开回调会负责清理。
+      });
+    }
+  }
+
+  function recordAudit(audit: RecentTunnel): void {
+    recentTunnels.unshift(audit);
+    if (recentTunnels.length > RECENT_TUNNEL_LIMIT) recentTunnels.length = RECENT_TUNNEL_LIMIT;
+  }
+
+  function settleResolve(pending: PendingTunnel, socket: Socket): void {
+    if (pending.settled) {
+      socket.destroy();
+      return;
+    }
+    pending.settled = true;
+    clearTimeout(pending.timer);
+    pending.abortCleanup?.();
+    pendingByTicket.delete(pending.ticketBytes.toString("hex"));
+    pendingByRequest.delete(pending.requestId);
+    handshakeSockets.delete(socket);
+    pending.audit.outcome = "connected";
+    pending.audit.error = null;
+    // 交给调用方之前去掉握手阶段的空闲超时，长时间空闲的 ssh 连接不应该被断开。
+    socket.setTimeout(0);
+    pending.resolveRaw(socket);
+  }
+
+  function settleReject(pending: PendingTunnel, error: Error): void {
+    if (pending.settled) return;
+    pending.settled = true;
+    clearTimeout(pending.timer);
+    pending.abortCleanup?.();
+    pendingByTicket.delete(pending.ticketBytes.toString("hex"));
+    pendingByRequest.delete(pending.requestId);
+    pending.audit.outcome = "failed";
+    pending.audit.error = error.message;
+    pending.rejectRaw(error);
+  }
+
+  function rejectPendingsFor(clientId: string, error: Error): void {
+    for (const pending of [...pendingByRequest.values()]) {
+      if (pending.clientId === clientId) settleReject(pending, error);
+    }
+  }
+
+  function acceptTunnelSocket(socket: Socket): void {
+    handshakeSockets.add(socket);
+    socket.on("close", () => handshakeSockets.delete(socket));
+    socket.setNoDelay(true);
+    socket.on("error", () => {
+      // 配对前对端断开是正常失败，等超时清理 pending。
+    });
+    socket.setTimeout(TUNNEL_TIMEOUT_MS, () => socket.destroy());
+    let buffered = Buffer.alloc(0);
+    let pending: PendingTunnel | null = null;
+
+    const onClose = (): void => {
+      // helper 已经收到 ack 但在确认前断开时，连接实际上不可用；立即拒绝，
+      // 不要等调用方把数据写进一个已经失效的通道。
+      if (pending && !pending.settled) {
+        settleReject(pending, new Error("helper 在确认握手前断开"));
+      }
+    };
+    socket.once("close", onClose);
+    const onEnd = (): void => {
+      // allowHalfOpen 下对端只发 FIN 不会触发 close；确认前半关闭说明它不会再确认。
+      if (pending && !pending.settled) {
+        settleReject(pending, new Error("helper 在确认握手前断开"));
+      }
+    };
+    socket.once("end", onEnd);
+
+    const onData = (chunk: Buffer): void => {
+      buffered = Buffer.concat([buffered, chunk]);
+
+      if (!pending) {
+        if (buffered.length < TICKET_BYTES) return;
+        const received = buffered.subarray(0, TICKET_BYTES);
+        const found = pendingByTicket.get(received.toString("hex"));
+        if (!found || !timingSafeEqual(received, found.ticketBytes)) {
+          socket.destroy();
+          return;
+        }
+        pending = found;
+        buffered = buffered.subarray(TICKET_BYTES);
+        // helper 在收到 ack 后才开始转发字节；假 daemon 拿不到只经过可信通道的 ack。
+        socket.write(pending.ackBytes);
+      }
+
+      if (buffered.length < HELPER_CONFIRM_BYTES) return;
+      const confirm = buffered[0];
+      buffered = buffered.subarray(HELPER_CONFIRM_BYTES);
+      if (confirm !== HELPER_CONFIRM_BYTE) {
+        socket.off("data", onData);
+        socket.off("close", onClose);
+        socket.off("end", onEnd);
+        settleReject(pending, new Error("helper 未确认 daemon 握手"));
+        socket.destroy();
+        return;
+      }
+
+      socket.off("data", onData);
+      socket.off("close", onClose);
+      socket.off("end", onEnd);
+      socket.pause();
+      if (buffered.length > 0) socket.unshift(buffered);
+      settleResolve(pending, socket);
+    };
+    socket.on("data", onData);
+  }
+
+  // listener 在插件加载时就常驻，避免第一次 tunnel 撞上 WSL NAT 的转发延迟；
+  // 也避免懒启动时 close 与 listen 回调的竞态。
+  const listenerReady = new Promise<number>((resolve, reject) => {
+    rejectListenerStart = reject;
+    const pendingServer = createServer({ allowHalfOpen: true }, acceptTunnelSocket);
+    startingServer = pendingServer;
+    const onError = (error: Error): void => {
+      startingServer = null;
+      rejectListenerStart = null;
+      reject(error);
+    };
+    pendingServer.once("error", onError);
+    pendingServer.listen(0, "127.0.0.1", () => {
+      pendingServer.off("error", onError);
+      startingServer = null;
+      rejectListenerStart = null;
+      if (closed) {
+        pendingServer.close();
+        reject(new Error("client-bridge 已停止"));
+        return;
+      }
+      const address = pendingServer.address();
+      if (!address || typeof address === "string") {
+        pendingServer.close();
+        reject(new Error("无法取得 tunnel listener 端口"));
+        return;
+      }
+      tunnelServer = pendingServer;
+      pendingServer.on("error", (error) => {
+        console.error(`[client-bridge] tunnel listener 错误：${errorMessage(error)}`);
+      });
+      resolve(address.port);
+    });
+  });
+  // 没有 connect 时 listener 启动失败不会被 await；提前消费，避免 unhandled rejection。
+  void listenerReady.catch(() => {});
+
+  async function connect(
+    target: ClientTarget,
+    options: ClientLinkConnectOptions = {},
+  ): Promise<Socket> {
+    if (closed) throw new Error("client-bridge 已停止");
+    const subscriber = options.clientId
+      ? subscribers.get(options.clientId)
+      : activeSubscriber();
+    if (!subscriber) throw new Error("没有已连接的 Paseo 桌面客户端");
+    let port: number;
+    try {
+      port = await listenerReady;
+    } catch (error) {
+      throw new Error(`tunnel listener 启动失败：${errorMessage(error)}`);
+    }
+    if (closed) throw new Error("client-bridge 已停止");
+    // 订阅可能在等待 listener 的微任务里断开；此时 rejectPendingsFor 已经执行过。
+    if (subscriber.signal.aborted) throw new Error("客户端已断开");
+
+    const ticketBytes = randomBytes(TICKET_BYTES);
+    const ticket = ticketBytes.toString("base64url");
+    const ackBytes = randomBytes(ACK_BYTES);
+    const ack = ackBytes.toString("base64url");
+    const requestId = randomBytes(9).toString("base64url");
+    const requestedBy = options.requestedBy ?? "unknown";
+    const audit: RecentTunnel = {
+      requestId,
+      requestedBy,
+      target,
+      clientId: subscriber.entry.clientId,
+      startedAt: new Date().toISOString(),
+      outcome: "pending",
+      error: null,
+    };
+    recordAudit(audit);
+
+    let pending: PendingTunnel;
+    const socketPromise = new Promise<Socket>((resolve, reject) => {
+      pending = {
+        requestId,
+        ticket,
+        ticketBytes,
+        ackBytes,
+        target,
+        clientId: subscriber.entry.clientId,
+        requestedBy,
+        audit,
+        settled: false,
+        timer: setTimeout(() => {
+          settleReject(pending, new Error("等待 helper 连接超时"));
+        }, TUNNEL_TIMEOUT_MS),
+        abortCleanup: null,
+        resolveRaw: resolve,
+        rejectRaw: reject,
+      };
+      pendingByTicket.set(ticketBytes.toString("hex"), pending);
+      pendingByRequest.set(requestId, pending);
+
+      const signal = options.signal;
+      if (!signal) return;
+      const onAbort = (): void => settleReject(pending, new Error("连接已取消"));
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      pending.abortCleanup = () => signal.removeEventListener("abort", onAbort);
+    });
+
+    if (options.signal?.aborted) return socketPromise;
+    // push 可能因为客户端链路拥塞而迟迟不 resolve；不能让它拖住已经创建的 socketPromise。
+    void subscriber.push({
+      type: "tunnel",
+      requestId,
+      target,
+      requestedBy,
+      port,
+      ticket,
+      ack,
+    }).catch((error) => {
+      settleReject(pending!, new Error(`向客户端发送 tunnel 请求失败：${errorMessage(error)}`));
+    });
+    return socketPromise;
+  }
+
+  server.handle(clientLinkSubscription, (input, context) => {
+    if (closed) throw new Error("client-bridge 已停止");
+    const entry: ClientEntry = { ...input, connectedAt: new Date().toISOString() };
+    const subscriber: Subscriber = {
+      entry,
+      sequence: nextSequence++,
+      signal: context.signal,
+      push: context.push,
+    };
+    const previous = subscribers.get(entry.clientId);
+    subscribers.set(entry.clientId, subscriber);
+    if (previous) rejectPendingsFor(entry.clientId, new Error("客户端重新订阅，原连接已取消"));
+
+    context.signal.addEventListener(
+      "abort",
+      () => {
+        if (subscribers.get(entry.clientId) !== subscriber) return;
+        subscribers.delete(entry.clientId);
+        rejectPendingsFor(entry.clientId, new Error("客户端已断开"));
+        broadcastStatus();
+      },
+      { once: true },
+    );
+    broadcastStatus();
+  });
+
+  server.handle(clientLinkFail, ({ requestId, message }) => {
+    const pending = pendingByRequest.get(requestId);
+    if (!pending) return { rejected: false };
+    settleReject(pending, new Error(message ?? "客户端未能建立 tunnel"));
+    return { rejected: true };
+  });
+
+  server.handle(clientLinkSnapshot, () => ({
+    activeClientId: activeSubscriber()?.entry.clientId ?? null,
+    clients: [...subscribers.values()].map((subscriber) => subscriber.entry),
+    recentTunnels: recentTunnels.map((tunnel) => ({ ...tunnel })),
+    servicePath,
+  }));
+
+  return {
+    connect,
+    setServicePath(path) {
+      servicePath = path;
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const pending of [...pendingByRequest.values()]) {
+        settleReject(pending, new Error("client-bridge 已停止"));
+      }
+      subscribers.clear();
+      if (startingServer) {
+        startingServer.close();
+        startingServer = null;
+      }
+      rejectListenerStart?.(new Error("client-bridge 已停止"));
+      rejectListenerStart = null;
+      tunnelServer?.close();
+      tunnelServer = null;
+      for (const socket of handshakeSockets) socket.destroy();
+      handshakeSockets.clear();
+    },
+  };
+}

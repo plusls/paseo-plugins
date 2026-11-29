@@ -1,0 +1,190 @@
+# client-bridge
+
+Paseo 插件：在 daemon 插件和 Paseo 桌面客户端所在机器之间建立通用字节通道。daemon 插件把 `tcp`、`unix`、`pipe` 目标交给本插件，本插件通过桌面客户端上的 helper 连接目标，再把双端字节流交回调用方。主要目标是 WSL 里的 daemon 配 Windows 上的桌面客户端这类 daemon 和客户端不在同一台机器、但客户端本机有可用资源的场景。
+
+ssh-agent 转发由独立的 [ssh-agent-bridge](../ssh-agent-bridge/README.md) 插件基于本插件实现，本插件本身不包含任何 ssh-agent 逻辑。
+
+## 组成
+
+- **插件 server**：跑在 daemon 上，维护已注册的桌面客户端，按订阅顺序选出活跃 client。插件加载时启动两个 listener：
+  - 一个常驻 TCP listener，监听 `127.0.0.1` 的随机端口，供 helper 回连并对接字节流；
+  - 一个本机 link service，监听 Unix socket 或 Windows 命名管道，供其他 daemon 插件发起连接。
+- **插件 client**：跑在桌面客户端里，低频读取 helper 的 `ready.json`，调用 `/health` 确认可用后订阅到 daemon。收到 tunnel 事件后请求 helper 的 `/tunnel`，失败时通过 `client-link.fail` 回报。
+- **client helper**：跑在桌面客户端所在机器上，是一个独立的 `client-helper.cjs`。它监听 `127.0.0.1`，连接本机的 `tcp`、`pipe`、`unix` 目标，并和 daemon 的常驻 listener 对接待转发的字节流。helper 不执行命令，也没有关闭接口。
+
+## 使用前提
+
+- Paseo 0.18.0 或更高版本
+- 桌面客户端所在机器能找到 Paseo 或 Node，用来运行 helper；daemon 不需要额外安装 Node
+- 桌面客户端所在的 Paseo home 与 helper 使用同一个 `PASEO_HOME`。默认都是 `~/.paseo`；设置了自定义 home 时，启动 helper 的终端也要设置相同的值
+- daemon 的 tunnel listener 只在 `127.0.0.1` 上监听，所以 helper 必须能直接访问 daemon 的 loopback：daemon 与客户端在同一台机器，或 WSL2 使用 mirrored 网络这类 localhost 互通的环境。远程 daemon 需要额外中继，当前未实现
+
+## 安装
+
+从 GitHub 的 monorepo 子目录安装：
+
+```bash
+paseo plugin install github:plusls/paseo-plugins:plugins/client-bridge
+```
+
+本地开发时在仓库根目录执行：
+
+```bash
+paseo plugin install "$PWD/plugins/client-bridge"
+```
+
+使用 ssh-agent 转发时还需要安装 [ssh-agent-bridge](../ssh-agent-bridge/README.md)。
+
+## 启动 helper
+
+helper 不会随插件或 Paseo 自动启动。在**桌面客户端所在机器**打开终端，执行对应平台的一键命令。`start` 在前台运行，按 Ctrl+C 停止。
+
+Windows PowerShell：
+
+```powershell
+irm https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.ps1 | iex
+```
+
+macOS / Linux：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.sh | sh
+```
+
+脚本只负责下载 `client-helper.cjs`、寻找 Paseo 或 Node、把动作交给 helper。生命周期逻辑全部在 helper 里：`start`、`status`、`stop`、`restart`。
+
+### 生命周期命令
+
+Windows 上 `irm | iex` 只会执行默认的 `start`。其他动作把下载内容包成 scriptblock，再把动作作为参数传进去：
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.ps1))) status
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.ps1))) stop
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.ps1))) restart
+```
+
+macOS / Linux 通过 `sh -s <action>` 传动作：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.sh | sh -s status
+curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.sh | sh -s stop
+curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.sh | sh -s restart
+```
+
+动作语义：
+
+- `start`：默认动作。已有实例的 `/health` 正常时打印 `already running` 并退出，不会启动第二个。`/health` 失败时不信任记录里的 PID，把 `ready.json` 当作残留清理后继续启动。两个 `start` 同时执行时用 `ready/start.lock` 串行化，拿不到锁的进程不会写出第二份 `ready.json`。
+- `status`：读取 `ready.json`，打印 `running`、`stopped` 或 `not responding`，以及 pid、端口、版本、启动时间和 helper 发现的 ssh-agent 目标。不打印 token。
+- `stop`：只有通过 token 鉴权的 `/health` 确认了 PID 属于 helper，才向该 PID 发信号并等待退出，必要时强制结束。`/health` 失败时只清理 `ready.json`，不结束进程，避免 PID 被复用时错误地结束无关进程。Windows 上 `process.kill` 直接终止进程，残留的 `ready.json` 由 `stop` 清理。
+- `restart`：先 `stop` 再 `start`，和 `start` 一样在前台运行。
+- helper 在前台被 Ctrl+C、关闭终端（SIGHUP）或收到 SIGBREAK 时，会先删除自己写的 `ready.json` 再退出。
+
+下载失败时，平台脚本会继续使用 `<PASEO_HOME>/client-helper/client-helper.cjs` 的本地副本，并打印警告；只有本地也没有副本时才报错退出。
+
+也可以把脚本保存下来直接运行，动作作为第一个参数：
+
+```powershell
+.\start-helper.ps1 status
+.\start-helper.ps1 stop
+```
+
+```bash
+sh start-helper.sh status
+sh start-helper.sh restart
+```
+
+### 手动运行
+
+helper 下载到 `<PASEO_HOME 或 ~/.paseo>/client-helper/client-helper.cjs`，也可以直接运行：
+
+```bash
+node ~/.paseo/client-helper/client-helper.cjs status
+node ~/.paseo/client-helper/client-helper.cjs start
+```
+
+Windows 上如果没有 `node`，可以用 Paseo 的 Electron 运行时：
+
+```powershell
+$env:ELECTRON_RUN_AS_NODE="1"
+& "C:\完整路径\Paseo.exe" "$HOME\.paseo\client-helper\client-helper.cjs" status
+```
+
+## 文件位置和窄链接
+
+helper 的文件都在 Paseo home 下：
+
+```text
+<PASEO_HOME>/
+  client-helper/
+    client-helper.cjs
+    id                    # 0600，稳定 helperId，首次启动生成
+    ready/
+      ready.json          # 0600，含 version/port/pid/token/helperId/startedAt 和 sshAgentTarget
+      start.lock          # 只在启动窗口存在，准备完成后删除
+  desktop-attachments/
+    client-helper -> <PASEO_HOME>/client-helper/ready
+```
+
+`desktop-attachments/client-helper` 是一个只指向 `ready/` 的目录链接。Paseo 桌面客户端的私有桥 `read_file_base64` 只允许读取 `<paseo home>/desktop-attachments` 下的文件，插件和适配插件通过这个链接读取 `ready.json`。链接把可读范围限制在 `ready/`，不会暴露 helper 的其他文件。
+
+- Windows 使用 junction（`fs.symlinkSync(..., "junction")`）。目录 junction 不需要 `SeCreateSymbolicLinkPrivilege`，普通用户也能创建。
+- macOS / Linux 使用普通目录符号链接。
+- 已存在的路径如果不是这个链接，或者链接指向别处，helper 会报错退出，不会自动删除或覆盖。
+
+`ready.json` 里的 `sshAgentTarget` 是 helper 根据本机环境发现的 ssh-agent 目标，供 ssh-agent-bridge 这类适配插件读取；client-bridge 自己不会使用这个字段。`helperId` 是 helper 首次启动时生成并持久化的随机标识，不含用户信息；适配插件用它区分不同机器上的 helper。
+
+当前实现依赖 Paseo 的路径检查只做字符串前缀匹配，不解析 realpath；如果 Paseo 以后收紧了路径校验，需要改成让 helper 直接把 ready 写到 `desktop-attachments`，或提供手动配置入口。
+
+## link service
+
+daemon 插件通过本机 link service 请求通道。server 在插件加载时创建它，路径由 Paseo home 决定：
+
+- Unix：`<PASEO_HOME>/client-bridge/link.sock`，权限 0600，目录 0700
+- Windows：`\\.\pipe\paseo-client-bridge-link-<home 哈希>`
+- home 路径太长、超过 `sun_path` 限制时，退到 `<tmpdir>/paseo-<uid>/client-bridge-link-<home 哈希>.sock`
+
+协议很短：
+
+1. 调用方连接 socket，写入 4 字节大端长度和 JSON 请求 `{ target, requestedBy, clientId? }`，请求体上限 4 KiB。`clientId` 是目标上报方的 helperId；带上它时只使用该 helper 的通道，不带时使用当前活跃 client。
+2. server 校验 target，调用内部 `connect()`，等待 helper 配对。
+3. 成功时 server 写回 1 字节 `1`，之后双向转发原始字节；失败时写回 1 字节 `0`、2 字节大端长度和 UTF-8 错误文本，然后关闭。
+
+调用方在配对完成前断开时，server 会取消这次 tunnel；配对完成后调用方只半关闭写端时，通道继续保留，回复仍然可以传回去。不带 `clientId` 的请求交给最后订阅的 client；`requestedBy` 只用于审计和面板展示，不参与权限判断。
+
+link service 的 socket 目录要求是当前用户拥有的 0700 真实目录，符号链接会被拒绝；Windows 使用命名管道的默认访问控制。安全模型假定 Paseo 插件可信，其他 OS 用户和网页不可信。
+
+## 工作原理
+
+1. helper 启动后监听 `127.0.0.1` 的随机端口，生成 32 字节随机 token，把端口、PID、token、启动时间和本机 ssh-agent 目标原子写入 `ready.json`。
+2. 桌面客户端插件低频读取 `ready.json`，用 token 调用 `/health`，成功后以 helper 的 `helperId` 作为 `clientId` 订阅 `client-link.tunnel`，成为 daemon 上的活跃 client。
+3. 插件加载时就在 `127.0.0.1` 上启动常驻 TCP listener。daemon 插件通过 link service 请求目标时，本插件为这次转发生成一次性 ticket 和 32 字节 ack，把 `{ requestId, target, requestedBy, port, ticket, ack }` 推给对应的 client。
+4. 桌面客户端把同一份信息 POST 到 helper 的 `/tunnel`。helper 先连接目标，再连接 daemon listener，写出 ticket；daemon 按 ticket 找到请求后写回 ack。
+5. helper 用 `timingSafeEqual` 校验 ack，确认对端确实是 daemon 且目标仍然存活后，向 daemon 写 1 字节确认。daemon 收到确认才把通道交给调用方，避免目标在握手窗口断开时调用方拿到一条已经失效的通道。校验失败或确认前断开都返回错误并清理；配对前有超时。
+
+`requestedBy` 只用于审计和面板展示，不参与权限判断。
+
+## 安全边界
+
+Paseo 插件本身是可信的。helper 防的是其他 OS 用户、网页和误连：
+
+- HTTP 只监听 `127.0.0.1`，请求必须带 `Authorization: Bearer <token>`，token 用 `timingSafeEqual` 比较
+- 校验 `Host`，只接受 `127.0.0.1:<port>` 和 `localhost:<port>`
+- `Origin` 只放行 `paseo://app` 和 `http://localhost:*`、`http://127.0.0.1:*`；CORS 只回显放行的 Origin
+- 请求体有大小限制，只提供 `/health` 和 `/tunnel`，没有命令执行、文件读取或关闭接口
+- helper 只连接可信插件给它的 raw target，不做路径白名单
+- link service 只接受本机同用户连接，请求体有大小限制，socket 目录拒绝符号链接
+
+接受的边界：同一用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service。token 不进入日志、审计事件或面板；面板只显示 helper 状态和最近的 tunnel 记录。
+
+## 面板
+
+安装插件后，在 Paseo 的 workspace 面板里打开 `Client Bridge`：
+
+- helper 是否就绪、端口、PID、版本、启动时间
+- link service 的 socket 路径
+- 当前活跃 client 和所有已注册 client
+- 最近的 tunnel 审计：`requestedBy`、目标、时间、结果和错误
+
+## 相关插件
+
+- [ssh-agent-bridge](../ssh-agent-bridge/README.md)：监听 daemon 本机的 ssh-agent 假 socket，通过本插件的 link service 转发到桌面客户端所在机器的 ssh-agent。

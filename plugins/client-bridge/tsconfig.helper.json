@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "Node16",
+    "moduleResolution": "Node16",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "rootDir": "bin",
+    "outDir": "bin",
+    "noEmit": false
+  },
+  "include": ["bin/client-helper.ts"],
+  "exclude": []
+}

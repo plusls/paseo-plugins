@@ -1,0 +1,411 @@
+import type { SubscriptionEvent } from "@getpaseo/plugin";
+import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
+import {
+  clientLinkFail,
+  clientLinkSubscription,
+  HELPER_PROTOCOL_VERSION,
+  type ClientEntry,
+  type ClientPlatform,
+  type HelperReady,
+} from "../shared/link";
+
+const POLL_MS = 5_000;
+const HEALTH_TIMEOUT_MS = 3_000;
+const TUNNEL_POST_TIMEOUT_MS = 15_000;
+
+/** 由 index.client.tsx 注入桌面私有桥和 fetch，controller 本身不依赖 react-native。 */
+export interface ClientBridgeEnvironment {
+  desktopAvailable(): boolean;
+  platform(): ClientPlatform | null;
+  readReady(): Promise<HelperReady | null>;
+  getProblem(): string | null;
+  fetch: typeof globalThis.fetch;
+}
+
+type ClientLinkEvent = SubscriptionEvent<typeof clientLinkSubscription>;
+type TunnelEvent = Extract<ClientLinkEvent, { type: "tunnel" }>;
+
+export type HelperStatus = Omit<HelperReady, "token" | "helperId">;
+
+export interface BridgeState {
+  phase: "unsupported" | "waiting-helper" | "ready";
+  helper: HelperStatus | null;
+  problem: string | null;
+  activeClientId: string | null;
+  clients: ClientEntry[];
+  subscribed: boolean;
+}
+
+let state: BridgeState = {
+  phase: "unsupported",
+  helper: null,
+  problem: null,
+  activeClientId: null,
+  clients: [],
+  subscribed: false,
+};
+
+const listeners = new Set<() => void>();
+
+export function getBridgeState(): BridgeState {
+  return state;
+}
+
+export function subscribeBridge(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function update(patch: Partial<BridgeState>): void {
+  state = { ...state, ...patch };
+  for (const listener of listeners) listener();
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function publicHelper(ready: HelperReady): HelperStatus {
+  const { version, port, pid, startedAt } = ready;
+  return { version, port, pid, startedAt };
+}
+
+function timeoutSignal(timeoutMs: number): { signal: AbortSignal; done: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return { signal: controller.signal, done: () => clearTimeout(timer) };
+}
+
+async function checkHealth(
+  env: ClientBridgeEnvironment,
+  ready: HelperReady,
+): Promise<string | null> {
+  const { signal, done } = timeoutSignal(HEALTH_TIMEOUT_MS);
+  try {
+    const response = await env.fetch(`http://127.0.0.1:${ready.port}/health`, {
+      headers: { Authorization: `Bearer ${ready.token}` },
+      signal,
+    });
+    if (!response.ok) return `helper 健康检查失败：HTTP ${response.status}`;
+    const body: unknown = await response.json();
+    if (!body || typeof body !== "object" || (body as { ok?: unknown }).ok !== true) {
+      return "helper 健康检查返回了意外内容";
+    }
+    return null;
+  } catch (error) {
+    return `无法访问 helper：${errorMessage(error)}`;
+  } finally {
+    done();
+  }
+}
+
+async function readErrorDetail(response: Response): Promise<string> {
+  try {
+    const text = await response.text();
+    return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+  } catch {
+    return "";
+  }
+}
+
+export function startClientBridge(
+  client: PluginClientContext,
+  env: ClientBridgeEnvironment,
+): () => void {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let polling = false;
+  let rerun = false;
+  let currentReady: HelperReady | null = null;
+
+  interface ActiveSubscription {
+    key: string;
+    live: boolean;
+    release(): void;
+  }
+  let subscription: ActiveSubscription | null = null;
+
+  function releaseSubscription(): void {
+    const current = subscription;
+    subscription = null;
+    if (current) {
+      try {
+        current.release();
+      } catch {
+        // 释放失败不影响后续重新订阅。
+      }
+    }
+    if (state.subscribed) update({ subscribed: false });
+  }
+
+  function reportFailure(requestId: string, message: string): void {
+    void client
+      .rpc(clientLinkFail, { requestId, message: message.slice(0, 500) })
+      .catch(() => {
+        // helper 已经失败；上报失败只说明服务端可能已经超时清理，不需要重试。
+      });
+  }
+
+  function markHelperUnavailable(reason: string): void {
+    // 先释放订阅，daemon 就不会继续把新的 tunnel 推给一个已经不可达的 helper。
+    releaseSubscription();
+    currentReady = null;
+    update({
+      phase: "waiting-helper",
+      helper: null,
+      problem: reason,
+      activeClientId: null,
+      clients: [],
+    });
+    kick();
+  }
+
+  async function forwardTunnel(event: TunnelEvent): Promise<void> {
+    const ready = currentReady;
+    if (!ready) {
+      reportFailure(event.requestId, "helper 未运行");
+      markHelperUnavailable("helper 未运行");
+      return;
+    }
+    const { signal, done } = timeoutSignal(TUNNEL_POST_TIMEOUT_MS);
+    try {
+      const response = await env.fetch(`http://127.0.0.1:${ready.port}/tunnel`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ready.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          target: event.target,
+          requestedBy: event.requestedBy,
+          requestId: event.requestId,
+          port: event.port,
+          ticket: event.ticket,
+          ack: event.ack,
+        }),
+        signal,
+      });
+      if (!response.ok) {
+        const detail = await readErrorDetail(response);
+        reportFailure(
+          event.requestId,
+          `helper 返回 ${response.status}${detail ? `：${detail}` : ""}`,
+        );
+        // 401/403 表示 token 或 Origin 已经不对，后续请求也不会成功；502 是目标连接失败，
+        // helper 本身还活着，不应因此释放订阅。
+        if (response.status === 401 || response.status === 403) {
+          markHelperUnavailable(`helper 拒绝了请求：HTTP ${response.status}`);
+        }
+      }
+    } catch (error) {
+      reportFailure(event.requestId, `请求 helper 失败：${errorMessage(error)}`);
+      markHelperUnavailable(`无法访问 helper：${errorMessage(error)}`);
+    } finally {
+      done();
+    }
+  }
+
+  function handleEvent(event: ClientLinkEvent): void {
+    if (stopped) return;
+    if (event.type === "status") {
+      update({ activeClientId: event.activeClientId, clients: event.clients });
+      return;
+    }
+    void forwardTunnel(event);
+  }
+
+  function subscriptionKey(ready: HelperReady): string {
+    // token 只参与内存中的订阅身份比较，不进入状态、日志和面板。
+    // helperId 稳定，helper 重启后仍沿用同一个 clientId。
+    return [ready.helperId, ready.port, ready.pid, ready.version, ready.token].join("|");
+  }
+
+  async function ensureSubscription(ready: HelperReady): Promise<void> {
+    const key = subscriptionKey(ready);
+    if (subscription?.key === key && subscription.live) return;
+    releaseSubscription();
+
+    const platform = env.platform();
+    if (!platform) {
+      update({ problem: "无法识别桌面平台，不能注册到 daemon" });
+      return;
+    }
+    let active: ActiveSubscription | null = null;
+    let handle: PluginSubscriptionHandle;
+    try {
+      handle = client.subscribe(
+        clientLinkSubscription,
+        {
+          clientId: ready.helperId,
+          helperVersion: String(ready.version),
+          platform,
+        },
+        handleEvent,
+        {
+          onClosed: (closed) => {
+            if (stopped) return;
+            // 旧订阅的关闭回调不能清掉同 key 的新订阅。
+            if (!active || subscription !== active) return;
+            subscription = null;
+            update({
+              subscribed: false,
+              problem: closed.error ? `订阅断开：${closed.error.message}` : null,
+            });
+            kick();
+          },
+        },
+      );
+    } catch (error) {
+      update({ problem: `订阅失败：${errorMessage(error)}` });
+      return;
+    }
+
+    active = {
+      key,
+      live: false,
+      release: () => {
+        void handle.release().catch(() => {
+          // 订阅已经结束时 release 会失败，这里没有需要恢复的状态。
+        });
+      },
+    };
+    subscription = active;
+    try {
+      await handle.ready;
+      if (stopped || subscription !== active) return;
+      active.live = true;
+      update({ subscribed: true, problem: null });
+    } catch (error) {
+      if (subscription === active) subscription = null;
+      update({ subscribed: false, problem: `订阅失败：${errorMessage(error)}` });
+      try {
+        active.release();
+      } catch {
+        // 同上，释放失败不额外处理。
+      }
+    }
+  }
+
+  async function reconcile(): Promise<void> {
+    if (!env.desktopAvailable()) {
+      releaseSubscription();
+      currentReady = null;
+      update({
+        phase: "unsupported",
+        helper: null,
+        problem: "只在 Paseo 桌面应用中可用",
+        activeClientId: null,
+        clients: [],
+      });
+      return;
+    }
+
+    const ready = await env.readReady();
+    if (!ready) {
+      releaseSubscription();
+      currentReady = null;
+      update({
+        phase: "waiting-helper",
+        helper: null,
+        problem: env.getProblem() ?? "helper 未运行",
+        activeClientId: null,
+        clients: [],
+      });
+      return;
+    }
+
+    // 旧 helper 不认识 tunnel 事件里的 ack，会把 daemon 写回的 ack 当成 ssh-agent
+    // 数据转发出去，必须先拒绝，不能只靠 /health。
+    if (ready.version !== HELPER_PROTOCOL_VERSION) {
+      const problem =
+        ready.version > HELPER_PROTOCOL_VERSION
+          ? `helper 协议版本 ${ready.version}，比插件支持的 ${HELPER_PROTOCOL_VERSION} 新；请更新 client-bridge 插件`
+          : `helper 协议版本 ${ready.version}，插件需要 ${HELPER_PROTOCOL_VERSION}；请运行 restart 更新 helper`;
+      releaseSubscription();
+      currentReady = null;
+      update({
+        phase: "waiting-helper",
+        helper: null,
+        problem,
+        activeClientId: null,
+        clients: [],
+      });
+      return;
+    }
+
+    const healthProblem = await checkHealth(env, ready);
+    if (healthProblem) {
+      releaseSubscription();
+      currentReady = null;
+      update({
+        phase: "waiting-helper",
+        helper: null,
+        problem: healthProblem,
+        activeClientId: null,
+        clients: [],
+      });
+      return;
+    }
+
+    currentReady = ready;
+    update({ phase: "ready", helper: publicHelper(ready), problem: null });
+    await ensureSubscription(ready);
+  }
+
+  function kick(): void {
+    if (stopped) return;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (polling) {
+      rerun = true;
+      return;
+    }
+    void tick();
+  }
+
+  async function tick(): Promise<void> {
+    if (stopped || polling) return;
+    polling = true;
+    try {
+      await reconcile();
+    } catch (error) {
+      releaseSubscription();
+      currentReady = null;
+      update({
+        phase: "waiting-helper",
+        helper: null,
+        problem: errorMessage(error),
+        activeClientId: null,
+        clients: [],
+      });
+    } finally {
+      polling = false;
+      if (!stopped) {
+        if (rerun) {
+          rerun = false;
+          timer = setTimeout(() => void tick(), 0);
+        } else {
+          timer = setTimeout(() => void tick(), POLL_MS);
+        }
+      }
+    }
+  }
+
+  function stop(): void {
+    if (stopped) return;
+    stopped = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    releaseSubscription();
+    currentReady = null;
+  }
+
+  update({ phase: "unsupported", helper: null, problem: null, subscribed: false });
+  kick();
+
+  return stop;
+}

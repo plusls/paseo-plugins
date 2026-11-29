@@ -1,0 +1,22 @@
+{
+  "name": "client-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Paseo 插件：在 daemon 插件和桌面客户端所在机器之间建立通用字节通道",
+  "scripts": {
+    "build:helper": "tsc -p tsconfig.helper.json && node -e \"require('node:fs').renameSync('bin/client-helper.js','bin/client-helper.cjs')\"",
+    "test": "pnpm run build:helper && tsc -p tsconfig.test.json && node --test test/*.test.mjs"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "README.md",
+    "OVERVIEW.md",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/",
+    "bin/",
+    "tsconfig.helper.json"
+  ]
+}

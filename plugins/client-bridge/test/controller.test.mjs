@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  getBridgeState,
+  startClientBridge,
+} from "./.build/client/controller.js";
+import { HELPER_PROTOCOL_VERSION } from "./.build/shared/link.js";
+import { delay, waitFor } from "./util.mjs";
+
+const READY_TOKEN = "A".repeat(43);
+
+function makeReady(overrides = {}) {
+  return {
+    version: HELPER_PROTOCOL_VERSION,
+    port: 4321,
+    pid: 1234,
+    token: READY_TOKEN,
+    helperId: "helper-a",
+    startedAt: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+function jsonResponse(body, status = 200) {
+  const text = JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => JSON.parse(text),
+    text: async () => text,
+  };
+}
+
+function tunnelEvent(requestId) {
+  return {
+    type: "tunnel",
+    requestId,
+    target: { kind: "unix", path: "/tmp/agent.sock" },
+    requestedBy: "test",
+    port: 5555,
+    ticket: Buffer.alloc(32, 1).toString("base64url"),
+    ack: Buffer.alloc(32, 2).toString("base64url"),
+  };
+}
+
+function createFakeClient() {
+  const subscribes = [];
+  const failures = [];
+  const context = {
+    rpc(_contract, input) {
+      failures.push(input);
+      return Promise.resolve({ rejected: true });
+    },
+    subscribe(_contract, input, onEvent, options) {
+      const record = {
+        input,
+        onEvent,
+        options,
+        released: false,
+      };
+      let resolveReady;
+      const ready = new Promise((resolve) => {
+        resolveReady = resolve;
+      });
+      record.resolveReady = resolveReady;
+      record.handle = {
+        ready,
+        release: async () => {
+          record.released = true;
+        },
+      };
+      subscribes.push(record);
+      // 模拟 daemon 立刻确认订阅。
+      Promise.resolve().then(() => resolveReady());
+      return record.handle;
+    },
+  };
+  return { context, subscribes, failures };
+}
+
+function createEnv(overrides = {}) {
+  const settings = {
+    desktop: true,
+    platform: "linux",
+    ready: makeReady(),
+    health: null,
+    tunnel: null,
+    ...overrides,
+  };
+  const env = {
+    desktopAvailable: () => settings.desktop,
+    platform: () => settings.platform,
+    readReady: async () => settings.ready,
+    getProblem: () => null,
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.endsWith("/health")) {
+        return settings.health ? settings.health() : jsonResponse({ ok: true });
+      }
+      return settings.tunnel ? settings.tunnel() : jsonResponse({ ok: true });
+    },
+  };
+  return { env, settings };
+}
+
+test("helper 健康时注册订阅，停止时释放", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env, settings } = createEnv();
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+
+  await waitFor(() => getBridgeState().subscribed && fake.subscribes.length === 1, {
+    message: "没有建立订阅",
+  });
+  const state = getBridgeState();
+  assert.equal(state.phase, "ready");
+  assert.equal(state.helper.port, settings.ready.port);
+  assert.equal("token" in state.helper, false, "状态里不能暴露 helper token");
+
+  const record = fake.subscribes[0];
+  assert.equal(record.input.helperVersion, String(HELPER_PROTOCOL_VERSION));
+  assert.equal(record.input.platform, "linux");
+  assert.equal(typeof record.input.clientId, "string");
+
+  stop();
+  assert.equal(record.released, true);
+  assert.equal(getBridgeState().subscribed, false);
+});
+
+test("helper 协议版本不匹配时不订阅并提示 restart", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env } = createEnv({ ready: makeReady({ version: HELPER_PROTOCOL_VERSION - 1 }) });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+
+  await waitFor(() => /协议版本/.test(getBridgeState().problem ?? ""), {
+    message: "没有提示协议版本不匹配",
+  });
+  assert.equal(getBridgeState().phase, "waiting-helper");
+  assert.match(getBridgeState().problem, /restart/);
+  assert.equal(fake.subscribes.length, 0);
+});
+
+test("tunnel 请求失败时释放订阅并上报", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env, settings } = createEnv({
+    tunnel: () => {
+      throw new Error("connection refused");
+    },
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(() => getBridgeState().subscribed && fake.subscribes.length === 1, {
+    message: "没有建立订阅",
+  });
+
+  // 让后续 reconcile 找不到 helper，避免释放后立刻用同一个 helper 重新订阅。
+  settings.ready = null;
+  fake.subscribes[0].onEvent(tunnelEvent("request-1"));
+
+  await waitFor(() => fake.failures.length === 1, { message: "没有上报 tunnel 失败" });
+  assert.equal(fake.failures[0].requestId, "request-1");
+  assert.match(fake.failures[0].message, /connection refused/);
+  await waitFor(() => fake.subscribes[0].released, { message: "helper 失败后没有释放订阅" });
+  await waitFor(() => getBridgeState().phase === "waiting-helper", {
+    message: "helper 失败后状态没有回到 waiting-helper",
+  });
+  assert.equal(getBridgeState().subscribed, false);
+});
+
+test("tunnel 返回 502 时保留订阅，403 时释放订阅", { timeout: 15000 }, async (t) => {
+  let tunnelStatus = 502;
+  const fake = createFakeClient();
+  const { env, settings } = createEnv({
+    tunnel: () =>
+      jsonResponse({ error: "无法连接目标" }, tunnelStatus),
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(() => getBridgeState().subscribed && fake.subscribes.length === 1, {
+    message: "没有建立订阅",
+  });
+  const record = fake.subscribes[0];
+
+  record.onEvent(tunnelEvent("request-502"));
+  await waitFor(() => fake.failures.length === 1, { message: "502 没有上报失败" });
+  assert.match(fake.failures[0].message, /502/);
+  assert.equal(record.released, false, "502 只说明目标不可达，不能释放订阅");
+  assert.equal(getBridgeState().subscribed, true);
+
+  tunnelStatus = 403;
+  settings.ready = null;
+  record.onEvent(tunnelEvent("request-403"));
+  await waitFor(() => fake.failures.length === 2, { message: "403 没有上报失败" });
+  assert.match(fake.failures[1].message, /403/);
+  await waitFor(() => record.released, { message: "403 后没有释放订阅" });
+  assert.equal(getBridgeState().subscribed, false);
+});
+
+test("旧订阅的关闭回调不清掉新订阅", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env, settings } = createEnv();
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(() => getBridgeState().subscribed && fake.subscribes.length === 1, {
+    message: "没有建立订阅",
+  });
+  const first = fake.subscribes[0];
+
+  // helper 重启后 token 和端口都会变，需要建立新订阅。
+  settings.ready = makeReady({ port: 4322, token: "B".repeat(43) });
+  first.options.onClosed({});
+  await waitFor(
+    () => fake.subscribes.length === 2 && getBridgeState().subscribed,
+    { message: "没有建立新订阅" },
+  );
+  const second = fake.subscribes[1];
+  assert.notEqual(second, first);
+
+  first.options.onClosed({ error: new Error("旧订阅关闭") });
+  await delay(100);
+  assert.equal(getBridgeState().subscribed, true);
+  assert.equal(second.released, false);
+});
