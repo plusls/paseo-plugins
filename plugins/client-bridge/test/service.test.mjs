@@ -155,6 +155,41 @@ test("link service 通过活跃 client 建立双向通道", { timeout: 15000 }, 
   assert.equal(snapshot.recentTunnels[0].requestedBy, "test-plugin");
 });
 
+test("link service 按 clientId 把请求交给指定 client，不落到活跃 client", { timeout: 15000 }, async (t) => {
+  const home = await makeTempHome("cb-service-");
+  t.after(() => removeDir(home));
+  const { handlers, service } = await startService(t, home);
+  const c1 = subscribe(handlers, "c1");
+  const c2 = subscribe(handlers, "c2");
+
+  const first = await connectApi(t, service.socketPath);
+  writeRequest(first.socket, {
+    target: TARGET,
+    requestedBy: "test-plugin",
+    clientId: "c1",
+  });
+  const event = await lastTunnel(c1.events);
+  const helper = await pairTunnel(event);
+  t.after(() => helper.destroy());
+  assert.equal((await readStatus(first.socket, first.reader)).ok, true);
+  assert.equal(
+    c2.events.filter((item) => item.type === "tunnel").length,
+    0,
+    "显式 clientId 的请求不能落到活跃 client",
+  );
+
+  const second = await connectApi(t, service.socketPath);
+  writeRequest(second.socket, {
+    target: TARGET,
+    requestedBy: "test-plugin",
+    clientId: "missing",
+  });
+  const status = await readStatus(second.socket, second.reader);
+  assert.equal(status.ok, false);
+  assert.match(status.message, /目标 helper 的 Paseo 桌面客户端未连接/);
+  assert.equal(c2.events.filter((item) => item.type === "tunnel").length, 0);
+});
+
 test("调用方半关闭写端后仍能收到 helper 的回复", { timeout: 15000 }, async (t) => {
   const home = await makeTempHome("cb-service-");
   t.after(() => removeDir(home));

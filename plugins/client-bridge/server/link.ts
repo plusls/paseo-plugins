@@ -256,7 +256,13 @@ export function createClientLink(server: PluginServerContext): ClientLink {
     const subscriber = options.clientId
       ? subscribers.get(options.clientId)
       : activeSubscriber();
-    if (!subscriber) throw new Error("没有已连接的 Paseo 桌面客户端");
+    if (!subscriber) {
+      throw new Error(
+        options.clientId
+          ? "目标 helper 的 Paseo 桌面客户端未连接"
+          : "没有已连接的 Paseo 桌面客户端",
+      );
+    }
     let port: number;
     try {
       port = await listenerReady;

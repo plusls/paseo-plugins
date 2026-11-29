@@ -568,6 +568,9 @@ test("POST /tunnel 把 TCP 目标接到假 daemon，校验 ack 后转发", { tim
   assert.deepEqual(ticketBytes, Buffer.from(ticket, "base64url"));
   await waitFor(() => received.length > 0, { message: "目标没有收到 daemon 数据" });
   assert.equal(received[0], "from-daemon");
+  // helper 校验 ack 并确认目标存活后，先写 1 字节确认；假 daemon 收到的是确认而不是业务数据。
+  await waitFor(() => buffered.length > 0, { message: "helper 没有确认握手" });
+  assert.equal(buffered[0], 0x01, "helper 握手确认字节不正确");
 
   daemonSocket.write("to-agent");
   await waitFor(() => buffered.toString("utf8").includes("echo:to-agent"), {
