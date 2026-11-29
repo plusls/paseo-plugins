@@ -104,6 +104,7 @@ export async function startFakeLinkService(home, options = {}) {
   const greeting = options.greeting ?? null;
   const sockets = new Set();
   const requests = [];
+  const queries = [];
   const socketPath =
     process.platform === "win32"
       ? `\\\\.\\pipe\\ssh-agent-bridge-test-${randomBytes(8).toString("hex")}`
@@ -115,6 +116,26 @@ export async function startFakeLinkService(home, options = {}) {
     socket.on("error", () => {});
     void (async () => {
       const request = await readFrame(socket);
+      if (request.query === "active-client") {
+        queries.push(request);
+        if (hold) return;
+        if (mode === "error") {
+          const body = Buffer.from(message, "utf8");
+          const header = Buffer.alloc(3);
+          header[0] = 0;
+          header.writeUInt16BE(body.length, 1);
+          socket.end(Buffer.concat([header, body]));
+          return;
+        }
+        const body = Buffer.from(
+          JSON.stringify({ activeClientId: options.activeClientId ?? null }),
+        );
+        const header = Buffer.alloc(3);
+        header[0] = 1;
+        header.writeUInt16BE(body.length, 1);
+        socket.end(Buffer.concat([header, body]));
+        return;
+      }
       requests.push(request);
       if (hold) return;
       if (mode === "error") {
@@ -141,6 +162,7 @@ export async function startFakeLinkService(home, options = {}) {
   return {
     socketPath,
     requests,
+    queries,
     async close() {
       for (const socket of sockets) socket.destroy();
       await new Promise((resolve) => server.close(resolve));

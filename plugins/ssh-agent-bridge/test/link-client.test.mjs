@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
-import { openLinkTunnel } from "./.build/server/link-client.js";
+import { openLinkTunnel, queryActiveClient } from "./.build/server/link-client.js";
 import {
   makeHome,
   readExact,
@@ -126,5 +126,33 @@ test("openLinkTunnel 在 socket 关闭时拒绝", { timeout: 15000 }, async (t) 
   await assert.rejects(
     openLinkTunnel({ socketPath, target: TARGET, requestedBy: "ssh-agent" }),
     /已关闭连接|ECONNRESET|EPIPE/,
+  );
+});
+
+test("queryActiveClient 返回活跃 client", { timeout: 15000 }, async (t) => {
+  const { service } = await makeLink(t, { activeClientId: "helper-a" });
+  assert.equal(await queryActiveClient({ socketPath: service.socketPath }), "helper-a");
+  assert.deepEqual(service.queries, [{ query: "active-client" }]);
+  assert.deepEqual(service.requests, [], "查询不能变成 tunnel 请求");
+});
+
+test("queryActiveClient 返回 null 表示没有活跃 client", { timeout: 15000 }, async (t) => {
+  const { service } = await makeLink(t);
+  assert.equal(await queryActiveClient({ socketPath: service.socketPath }), null);
+});
+
+test("queryActiveClient 把错误状态转成异常", { timeout: 15000 }, async (t) => {
+  const { service } = await makeLink(t, { mode: "error", message: "查询被拒绝" });
+  await assert.rejects(
+    queryActiveClient({ socketPath: service.socketPath }),
+    /查询被拒绝/,
+  );
+});
+
+test("queryActiveClient 超时后拒绝", { timeout: 15000 }, async (t) => {
+  const { service } = await makeLink(t, { hold: true });
+  await assert.rejects(
+    queryActiveClient({ socketPath: service.socketPath, timeoutMs: 100 }),
+    /超时/,
   );
 });

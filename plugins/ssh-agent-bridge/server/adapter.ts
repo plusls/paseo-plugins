@@ -15,8 +15,8 @@ export interface SshAgentBridgeOptions {
   fallbackSocketPath: string | null;
   /** client-bridge 插件在 daemon 本机提供的 link service socket。 */
   linkSocketPath: string;
-  /** 当前活跃桌面客户端提供的 ssh-agent 目标和上报方 helperId。 */
-  target(): ActiveSshAgentTarget | null;
+  /** 查询 client-bridge 当前活跃 client，并取出该 client 的 ssh-agent 目标。 */
+  resolveTarget(signal: AbortSignal): Promise<ActiveSshAgentTarget | null>;
 }
 
 export interface SshAgentBridge {
@@ -149,35 +149,43 @@ export function createSshAgentBridge(options: SshAgentBridgeOptions): SshAgentBr
     const abort = new AbortController();
     socket.on("close", () => abort.abort());
 
-    const target = options.target();
-    if (!target) {
-      fallbackToLocal(socket);
-      return;
-    }
-
-    void openLinkTunnel({
-      socketPath: options.linkSocketPath,
-      target: target.target,
-      clientId: target.clientId,
-      requestedBy: "ssh-agent",
-      signal: abort.signal,
-    })
-      .then((remote) => {
-        if (socket.destroyed) {
-          remote.destroy();
-          return;
-        }
-        // link service 在握手后立刻断开时，pipeSockets 会错过已经发生的 close。
-        if (remote.destroyed) {
+    void options
+      .resolveTarget(abort.signal)
+      .then((target) => {
+        if (socket.destroyed) return;
+        if (!target) {
           fallbackToLocal(socket);
           return;
         }
-        pipeSockets(socket, remote);
+        return openLinkTunnel({
+          socketPath: options.linkSocketPath,
+          target: target.target,
+          clientId: target.clientId,
+          requestedBy: "ssh-agent",
+          signal: abort.signal,
+        })
+          .then((remote) => {
+            if (socket.destroyed) {
+              remote.destroy();
+              return;
+            }
+            // link service 在握手后立刻断开时，pipeSockets 会错过已经发生的 close。
+            if (remote.destroyed) {
+              fallbackToLocal(socket);
+              return;
+            }
+            pipeSockets(socket, remote);
+          })
+          .catch((error) => {
+            if (socket.destroyed) return;
+            // 只在建立阶段回退；失败不会换到其他 client 重试。
+            console.error(`[ssh-agent-bridge] 经 client-bridge 连接失败：${errorMessage(error)}`);
+            fallbackToLocal(socket);
+          });
       })
       .catch((error) => {
         if (socket.destroyed) return;
-        // 只在建立阶段回退；失败不会换到其他 client 重试。
-        console.error(`[ssh-agent-bridge] 经 client-bridge 连接失败：${errorMessage(error)}`);
+        console.error(`[ssh-agent-bridge] 查询活跃 client 失败：${errorMessage(error)}`);
         fallbackToLocal(socket);
       });
   }

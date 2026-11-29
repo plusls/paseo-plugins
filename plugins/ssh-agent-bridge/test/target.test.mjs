@@ -46,20 +46,15 @@ function createHarness(initialOverrides = {}) {
   };
 }
 
-test("最新订阅的 client 决定活跃目标，断开后回退", { timeout: 15000 }, () => {
+test("按 clientId 返回已订阅 helper 的目标", { timeout: 15000 }, () => {
   const { tracker, subscribe, events } = createHarness();
   const first = subscribe("c1", TARGET_A);
-  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_A));
-
-  const second = subscribe("c2", TARGET_B);
-  assert.deepEqual(tracker.activeTarget(), active("c2", TARGET_B));
-  assert.equal(events.length, 2);
-
-  second.abort();
-  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_A));
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_A));
+  assert.equal(tracker.targetFor("c2"), null);
+  assert.equal(events.length, 1);
 
   first.abort();
-  assert.equal(tracker.activeTarget(), null);
+  assert.equal(tracker.targetFor("c1"), null);
   tracker.close();
 });
 
@@ -67,46 +62,43 @@ test("同一 client 重新订阅后，旧订阅的 abort 不影响新目标", { 
   const { tracker, subscribe } = createHarness();
   const oldSubscription = subscribe("c1", TARGET_A);
   const newSubscription = subscribe("c1", TARGET_C);
-  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_C));
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_C));
 
   oldSubscription.abort();
-  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_C));
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_C));
 
   newSubscription.abort();
-  assert.equal(tracker.activeTarget(), null);
+  assert.equal(tracker.targetFor("c1"), null);
   tracker.close();
 });
 
 test("override 替换自动目标，null 表示自动，更新立即生效", { timeout: 15000 }, () => {
   const { tracker, subscribe, setOverrides } = createHarness({ c1: TARGET_B });
   subscribe("c1", TARGET_A);
-  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_B));
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_B));
 
   setOverrides({ c1: null });
-  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_A));
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_A));
 
   // helper 没有上报目标，覆盖也是自动时没有有效目标，适配器回退本机。
   subscribe("c1", null);
-  assert.equal(tracker.activeTarget(), null);
+  assert.equal(tracker.targetFor("c1"), null);
 
   setOverrides({ c1: TARGET_C });
-  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_C));
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_C));
   tracker.close();
 });
 
-test("override 只影响对应的 clientId", { timeout: 15000 }, () => {
+test("override 只影响对应的 clientId，未知 client 没有目标", { timeout: 15000 }, () => {
   const { tracker, subscribe } = createHarness({ c1: TARGET_B });
+  assert.equal(tracker.targetFor("c1"), null, "没有订阅时不能只靠 override 使用目标");
+
   subscribe("c1", TARGET_A);
-  assert.deepEqual(tracker.activeTarget(), active("c1", TARGET_B));
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_B));
 
   subscribe("c2", TARGET_C);
-  assert.deepEqual(tracker.activeTarget(), active("c2", TARGET_C));
-
-  const third = subscribe("c3", null);
-  assert.equal(tracker.activeTarget(), null);
-
-  third.abort();
-  assert.deepEqual(tracker.activeTarget(), active("c2", TARGET_C));
+  assert.deepEqual(tracker.targetFor("c2"), active("c2", TARGET_C));
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_B));
   tracker.close();
 });
 
@@ -114,5 +106,5 @@ test("close 清空订阅", { timeout: 15000 }, () => {
   const { tracker, subscribe } = createHarness();
   subscribe("c1", TARGET_A);
   tracker.close();
-  assert.equal(tracker.activeTarget(), null);
+  assert.equal(tracker.targetFor("c1"), null);
 });

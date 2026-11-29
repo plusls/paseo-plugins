@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { sshAgentTargetSettings } from "./shared/settings";
 import { createSshAgentBridge } from "./server/adapter";
 import { injectSshAgentEnv } from "./server/hook-env";
+import { queryActiveClient } from "./server/link-client";
 import { resolveLinkSocketPath, resolveSshAgentSocketPath } from "./server/local-socket";
 import { resolvePaseoHome } from "./server/paseo-home";
 import {
@@ -35,11 +36,18 @@ export default function contribute(server: PluginServerContext) {
   );
 
   const targets = createSshAgentTargetTracker(server, () => overrides);
+  const linkSocketPath = resolveLinkSocketPath(home);
   const sshAgent = createSshAgentBridge({
     socketPath: resolveSshAgentSocketPath(home),
     fallbackSocketPath: process.env.SSH_AUTH_SOCK ?? null,
-    linkSocketPath: resolveLinkSocketPath(home),
-    target: () => targets.activeTarget(),
+    linkSocketPath,
+    resolveTarget: async (signal) => {
+      // client-bridge 负责按最后交互选择活跃 client；这里只把它的选择映射到
+      // 对应 helper 上报（或设置覆盖）的目标。
+      const clientId = await queryActiveClient({ socketPath: linkSocketPath, signal });
+      if (!clientId) return null;
+      return targets.targetFor(clientId);
+    },
   });
 
   const removeAgentHook = server.addHook("agent.open.before", ({ request }) =>

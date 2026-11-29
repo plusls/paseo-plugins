@@ -47,7 +47,7 @@ test("目标存在时通过 client-bridge link service 转发字节", { timeout:
   const { bridge, socketPath } = startBridge(t, home, {
     fallbackSocketPath: null,
     linkSocketPath: link.socketPath,
-    target: () => ({ clientId: "helper-a", target: TARGET }),
+    resolveTarget: async () => ({ clientId: "helper-a", target: TARGET }),
   });
   await bridge.ready;
 
@@ -74,7 +74,7 @@ test("没有活跃目标时回退到本机 SSH_AUTH_SOCK", { timeout: 20000 }, a
   const { bridge, socketPath } = startBridge(t, home, {
     fallbackSocketPath: localPath,
     linkSocketPath: path.join(home, "missing-link.sock"),
-    target: () => null,
+    resolveTarget: async () => null,
   });
   await bridge.ready;
 
@@ -94,7 +94,29 @@ test("link service 不可达时回退到本机 SSH_AUTH_SOCK", { timeout: 20000 
   const { bridge, socketPath } = startBridge(t, home, {
     fallbackSocketPath: localPath,
     linkSocketPath: path.join(home, "missing-link.sock"),
-    target: () => ({ clientId: "helper-a", target: TARGET }),
+    resolveTarget: async () => ({ clientId: "helper-a", target: TARGET }),
+  });
+  await bridge.ready;
+
+  const reply = await sendAndReceive(socketPath, Buffer.from("ping"));
+  assert.deepEqual(reply, Buffer.from("fallback:ping"));
+});
+
+test("查询活跃 client 失败时回退到本机 SSH_AUTH_SOCK", { timeout: 20000 }, async (t) => {
+  if (process.platform === "win32") {
+    t.skip("这个用例依赖 unix socket");
+    return;
+  }
+  const home = await makeTemp(t);
+  const localPath = path.join(home, "local-agent.sock");
+  const local = await startUnixAgent(localPath, "fallback:");
+  t.after(() => local.close());
+  const { bridge, socketPath } = startBridge(t, home, {
+    fallbackSocketPath: localPath,
+    linkSocketPath: path.join(home, "missing-link.sock"),
+    resolveTarget: async () => {
+      throw new Error("link service 不可达");
+    },
   });
   await bridge.ready;
 
@@ -116,7 +138,7 @@ test("link service 返回错误时回退到本机 SSH_AUTH_SOCK", { timeout: 200
   const { bridge, socketPath } = startBridge(t, home, {
     fallbackSocketPath: localPath,
     linkSocketPath: link.socketPath,
-    target: () => ({ clientId: "helper-a", target: TARGET }),
+    resolveTarget: async () => ({ clientId: "helper-a", target: TARGET }),
   });
   await bridge.ready;
 
@@ -133,7 +155,7 @@ test("没有活跃目标也没有 fallback 时返回 SSH_AGENT_FAILURE", { timeo
   const { bridge, socketPath } = startBridge(t, home, {
     fallbackSocketPath: null,
     linkSocketPath: path.join(home, "missing-link.sock"),
-    target: () => null,
+    resolveTarget: async () => null,
   });
   await bridge.ready;
 
@@ -156,7 +178,7 @@ test("fallback 指向 bridge 自己时不会递归回退", { timeout: 20000 }, a
     socketPath,
     fallbackSocketPath: socketPath,
     linkSocketPath: path.join(home, "missing-link.sock"),
-    target: () => null,
+    resolveTarget: async () => null,
   });
   t.after(() => bridge.close());
   await bridge.ready;
@@ -185,7 +207,7 @@ test("socket 目录是符号链接时拒绝启动且不改目标权限", { timeo
     socketPath,
     fallbackSocketPath: null,
     linkSocketPath: path.join(home, "missing-link.sock"),
-    target: () => null,
+    resolveTarget: async () => null,
   });
   t.after(() => bridge.close());
 
@@ -211,7 +233,7 @@ test("启动失败后 close 不删除链接目标里的同名文件", { timeout:
     socketPath,
     fallbackSocketPath: null,
     linkSocketPath: path.join(home, "missing-link.sock"),
-    target: () => null,
+    resolveTarget: async () => null,
   });
   t.after(() => bridge.close());
 
@@ -230,7 +252,7 @@ test("关闭时删除自己的 socket", { timeout: 20000 }, async (t) => {
   const { bridge, socketPath } = startBridge(t, home, {
     fallbackSocketPath: null,
     linkSocketPath: path.join(home, "missing-link.sock"),
-    target: () => null,
+    resolveTarget: async () => null,
   });
   await bridge.ready;
   assert.equal(existsSync(socketPath), true);
