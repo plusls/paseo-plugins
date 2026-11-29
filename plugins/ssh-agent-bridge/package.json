@@ -1,0 +1,19 @@
+{
+  "name": "ssh-agent-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Paseo 插件：把 daemon 的 ssh-agent 请求经 client-bridge 转发到桌面客户端所在机器的 ssh-agent",
+  "files": [
+    "paseo-plugin.json",
+    "README.md",
+    "OVERVIEW.md",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "test": "tsc -p tsconfig.test.json && tsc -p tsconfig.cross.json && node --test test/*.test.mjs"
+  }
+}

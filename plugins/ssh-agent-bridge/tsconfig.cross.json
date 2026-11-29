@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "noCheck": true,
+    "rootDir": "..",
+    "outDir": "test/.cross",
+    "noEmit": false
+  },
+  "include": ["server/local-socket.ts", "../client-bridge/server/socket.ts"]
+}

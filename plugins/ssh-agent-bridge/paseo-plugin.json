@@ -1,0 +1,6 @@
+{
+  "id": "ssh-agent-bridge",
+  "requirements": {
+    "paseo": ">=0.18.0"
+  }
+}
