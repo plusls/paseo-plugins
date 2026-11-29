@@ -204,16 +204,26 @@ export function ClientBridgePanel({
               ? `SOCKS5 127.0.0.1:${hostProxyQuery.data.socksPort}`
               : "未初始化"}
           </Text>
+          {hostProxyQuery.data?.status ? (
+            <Text style={styles.muted} selectable>
+              状态：{hostProxyQuery.data.status}
+            </Text>
+          ) : null}
+          {hostProxyQuery.data?.error ? (
+            <Text style={styles.danger} selectable>
+              错误：{hostProxyQuery.data.error}
+            </Text>
+          ) : null}
           <Text style={styles.muted}>
             远程 daemon 的 tunnel 经这个本地 SOCKS5 回连 daemon 的 loopback；同机部署不需要。
           </Text>
           {hostProxyQuery.data?.socksPort ? null : (
             <>
-              <Text style={styles.muted} selectable>
-                {hostProxyQuery.data?.status
-                  ? `状态：${hostProxyQuery.data.status}`
-                  : "桌面端尚未为该 host 建立代理。"}
-              </Text>
+              {hostProxyQuery.data?.status ? null : (
+                <Text style={styles.muted} selectable>
+                  桌面端尚未为该 host 建立代理。
+                </Text>
+              )}
               {navigation?.openBrowser ? (
                 <Pressable
                   accessibilityRole="button"

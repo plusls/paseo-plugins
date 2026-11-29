@@ -85,7 +85,7 @@ function createEnv(overrides = {}) {
     ready: makeReady(),
     health: null,
     tunnel: null,
-    socksPort: null,
+    hostProxy: null,
     ...overrides,
   };
   const env = {
@@ -93,7 +93,7 @@ function createEnv(overrides = {}) {
     platform: () => settings.platform,
     readReady: async () => settings.ready,
     getProblem: () => null,
-    readSocksPort: async () => settings.socksPort,
+    readHostProxy: async () => settings.hostProxy,
     fetch: async (input, init) => {
       const url = String(input);
       if (url.endsWith("/health")) {
@@ -146,6 +146,7 @@ test("helper 协议版本不匹配时不订阅并提示 restart", { timeout: 150
 test("tunnel 请求失败时释放订阅并上报", { timeout: 15000 }, async (t) => {
   const fake = createFakeClient();
   const { env, settings } = createEnv({
+    hostProxy: { socksPort: null, status: "reconnecting", error: "owner 校验失败" },
     tunnel: () => {
       throw new Error("connection refused");
     },
@@ -163,6 +164,8 @@ test("tunnel 请求失败时释放订阅并上报", { timeout: 15000 }, async (t
   await waitFor(() => fake.failures.length === 1, { message: "没有上报 tunnel 失败" });
   assert.equal(fake.failures[0].requestId, "request-1");
   assert.match(fake.failures[0].message, /connection refused/);
+  assert.match(fake.failures[0].message, /status=reconnecting/);
+  assert.match(fake.failures[0].message, /owner 校验失败/);
   await waitFor(() => fake.subscribes[0].released, { message: "helper 失败后没有释放订阅" });
   await waitFor(() => getBridgeState().phase === "waiting-helper", {
     message: "helper 失败后状态没有回到 waiting-helper",
@@ -221,10 +224,35 @@ test("host 代理可用时每次 tunnel 都带上本地 SOCKS5 端口", { timeou
   assert.equal(bodies[0].port, 5555);
 
   // host 代理可能在插件运行期间才初始化；每次 tunnel 都要重新读端口。
-  settings.socksPort = 41234;
+  settings.hostProxy = { socksPort: 41234, status: "ready", error: null };
   record.onEvent(tunnelEvent("request-proxy"));
   await waitFor(() => bodies.length === 2, { message: "helper 没有收到代理请求" });
   assert.equal(bodies[1].socksPort, 41234);
+});
+
+test("host 代理状态为 error 时仍尝试并上报代理错误", { timeout: 15000 }, async (t) => {
+  const bodies = [];
+  const fake = createFakeClient();
+  const { env } = createEnv({
+    hostProxy: { socksPort: 41234, status: "error", error: "SOCKS5 连接被拒绝" },
+    tunnel: (init) => {
+      bodies.push(JSON.parse(init.body));
+      return jsonResponse({ error: "无法通过客户端 host 代理连接 daemon：socket closed" }, 502);
+    },
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(() => getBridgeState().subscribed && fake.subscribes.length === 1, {
+    message: "没有建立订阅",
+  });
+
+  fake.subscribes[0].onEvent(tunnelEvent("request-proxy-error"));
+  await waitFor(() => fake.failures.length === 1, { message: "没有上报 tunnel 失败" });
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0].socksPort, 41234, "status 为 error 时仍应带上端口尝试");
+  assert.match(fake.failures[0].message, /helper 返回 502/);
+  assert.match(fake.failures[0].message, /status=error/);
+  assert.match(fake.failures[0].message, /SOCKS5 连接被拒绝/);
 });
 
 test("旧订阅的关闭回调不清掉新订阅", { timeout: 15000 }, async (t) => {

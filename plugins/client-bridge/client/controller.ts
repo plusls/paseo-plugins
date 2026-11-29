@@ -13,14 +13,21 @@ const POLL_MS = 5_000;
 const HEALTH_TIMEOUT_MS = 3_000;
 const TUNNEL_POST_TIMEOUT_MS = 15_000;
 
+/** client 本地 host 代理的快照。status 为 error 时 socksPort 仍可能可用，不能因此跳过 tunnel。 */
+export interface HostProxyInfo {
+  socksPort: number | null;
+  status: string | null;
+  error: string | null;
+}
+
 /** 由 index.client.tsx 注入桌面私有桥和 fetch，controller 本身不依赖 react-native。 */
 export interface ClientBridgeEnvironment {
   desktopAvailable(): boolean;
   platform(): ClientPlatform | null;
   readReady(): Promise<HelperReady | null>;
   getProblem(): string | null;
-  /** client 本地 Paseo host 代理的 SOCKS5 端口；远程 daemon 靠它访问 daemon 的 loopback。 */
-  readSocksPort(): Promise<number | null>;
+  /** client 本地 Paseo host 代理；远程 daemon 靠它的 SOCKS5 访问 daemon 的 loopback。 */
+  readHostProxy(): Promise<HostProxyInfo | null>;
   fetch: typeof globalThis.fetch;
 }
 
@@ -65,6 +72,15 @@ function update(patch: Partial<BridgeState>): void {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** 失败上报里附上 host 代理状态，daemon 面板才能区分“代理不可用”和“目标拒绝连接”。 */
+function hostProxyDetail(hostProxy: HostProxyInfo | null): string {
+  if (!hostProxy) return "";
+  const parts: string[] = [];
+  if (hostProxy.status) parts.push(`status=${hostProxy.status}`);
+  if (hostProxy.error) parts.push(`error=${hostProxy.error}`);
+  return parts.length > 0 ? `（host 代理：${parts.join("，")}）` : "";
 }
 
 function publicHelper(ready: HelperReady): HelperStatus {
@@ -178,9 +194,11 @@ export function startClientBridge(
       return;
     }
     const { signal, done } = timeoutSignal(TUNNEL_POST_TIMEOUT_MS);
+    let hostProxy: HostProxyInfo | null = null;
     try {
-      // host 代理只对远程 host 存在；同机部署没有它就是 null，helper 会走直连。
-      const socksPort = await env.readSocksPort().catch(() => null);
+      // host 代理只对远程 host 存在；同机部署没有它。status 为 error 时仍带上 socksPort
+      // 尝试，重连中的代理可能已经可用。
+      hostProxy = await env.readHostProxy().catch(() => null);
       const response = await env.fetch(`http://127.0.0.1:${ready.port}/tunnel`, {
         method: "POST",
         headers: {
@@ -194,7 +212,7 @@ export function startClientBridge(
           port: event.port,
           ticket: event.ticket,
           ack: event.ack,
-          socksPort,
+          socksPort: hostProxy?.socksPort ?? null,
         }),
         signal,
       });
@@ -202,7 +220,7 @@ export function startClientBridge(
         const detail = await readErrorDetail(response);
         reportFailure(
           event.requestId,
-          `helper 返回 ${response.status}${detail ? `：${detail}` : ""}`,
+          `helper 返回 ${response.status}${detail ? `：${detail}` : ""}${hostProxyDetail(hostProxy)}`,
         );
         // 401/403 表示 token 或 Origin 已经不对，后续请求也不会成功；502 是目标连接失败，
         // helper 本身还活着，不应因此释放订阅。
@@ -211,7 +229,10 @@ export function startClientBridge(
         }
       }
     } catch (error) {
-      reportFailure(event.requestId, `请求 helper 失败：${errorMessage(error)}`);
+      reportFailure(
+        event.requestId,
+        `请求 helper 失败：${errorMessage(error)}${hostProxyDetail(hostProxy)}`,
+      );
       markHelperUnavailable(`无法访问 helper：${errorMessage(error)}`);
     } finally {
       done();

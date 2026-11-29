@@ -5,7 +5,7 @@ import {
   desktopBridgePlatform,
   getDesktopProblem,
   readHelperReadyFile,
-  readHostProxySocksPort,
+  readHostProxyInfo,
 } from "./client/desktop";
 import { ClientBridgePanel } from "./client/panel";
 
@@ -29,9 +29,9 @@ export default function contribute(client: PluginClientContext) {
     platform: desktopBridgePlatform,
     readReady: readHelperReadyFile,
     getProblem: getDesktopProblem,
-    readSocksPort: async () => {
+    readHostProxy: async () => {
       const serverId = await readServerId();
-      return serverId ? readHostProxySocksPort(serverId) : null;
+      return serverId ? readHostProxyInfo(serverId) : null;
     },
     fetch: (input, init) => fetch(input, init),
   });

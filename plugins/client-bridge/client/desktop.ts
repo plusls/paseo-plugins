@@ -4,6 +4,7 @@ import {
   type ClientPlatform,
   type HelperReady,
 } from "../shared/link";
+import type { HostProxyInfo } from "./controller";
 
 /**
  * 这里访问 Paseo 桌面应用的私有桥，不在公开 SDK 里：
@@ -18,6 +19,7 @@ import {
 
 interface HostProxyStatus {
   status?: string;
+  error?: string | null;
   socksPort?: number | null;
 }
 
@@ -66,11 +68,17 @@ export async function readHostProxyStatus(serverId: string): Promise<HostProxySt
   }
 }
 
-/** host 代理可用时返回本地 SOCKS5 端口；未初始化或不是桌面客户端时返回 null。 */
-export async function readHostProxySocksPort(serverId: string): Promise<number | null> {
-  const status = await readHostProxyStatus(serverId);
-  const port = status?.socksPort;
-  return typeof port === "number" && Number.isInteger(port) && port > 0 ? port : null;
+/** 整个 host 代理条目不存在（未初始化或不是桌面客户端）时返回 null。 */
+export async function readHostProxyInfo(serverId: string): Promise<HostProxyInfo | null> {
+  const snapshot = await readHostProxyStatus(serverId);
+  if (!snapshot) return null;
+  const port = snapshot.socksPort;
+  return {
+    socksPort: typeof port === "number" && Number.isInteger(port) && port > 0 ? port : null,
+    status: typeof snapshot.status === "string" ? snapshot.status : null,
+    error:
+      typeof snapshot.error === "string" && snapshot.error.length > 0 ? snapshot.error : null,
+  };
 }
 
 export function getDesktopProblem(): string | null {

@@ -16,8 +16,12 @@ import {
 
 type ClientLinkEvent = SubscriptionEvent<typeof clientLinkSubscription>;
 
-// 本机 helper 正常几十毫秒就能完成配对；客户端链路半开时不要让 ssh 等满 10 秒才回退。
-const TUNNEL_TIMEOUT_MS = 3_000;
+// 本机 helper 正常几十毫秒就能完成配对，但远程 helper 要经桌面端的 host 代理回连：
+// Paseo 的 socket owner 校验单次最长 3 秒，helper 自己的各阶段超时是 5 秒。3 秒会让
+// daemon 在 helper 返回真实错误之前先超时，面板只能看到“等待 helper 连接超时”。
+// 10 秒覆盖常见慢路径，同时短于客户端 15 秒的 POST 总超时；更慢的失败会走
+// client-link.fail 的迟到上报，把真实错误补进审计。
+const TUNNEL_TIMEOUT_MS = 10_000;
 const RECENT_TUNNEL_LIMIT = 20;
 const TICKET_BYTES = 32;
 const ACK_BYTES = 32;
@@ -367,9 +371,20 @@ export function createClientLink(server: PluginServerContext): ClientLink {
 
   server.handle(clientLinkFail, ({ requestId, message }) => {
     const pending = pendingByRequest.get(requestId);
-    if (!pending) return { rejected: false };
-    settleReject(pending, new Error(message ?? "客户端未能建立 tunnel"));
-    return { rejected: true };
+    if (pending) {
+      settleReject(pending, new Error(message ?? "客户端未能建立 tunnel"));
+      return { rejected: true };
+    }
+    // daemon 已经超时或调用方已经取消时 pending 会被清理，客户端随后才拿到的
+    // helper 错误仍然有价值；补进审计并写日志，面板才能看到真实原因。
+    const recent = recentTunnels.find((tunnel) => tunnel.requestId === requestId);
+    if (!recent || recent.outcome !== "failed") return { rejected: false };
+    const detail = message ?? "客户端未能建立 tunnel";
+    if (recent.error !== detail && !recent.error?.includes(detail)) {
+      recent.error = recent.error ? `${recent.error}；客户端随后上报：${detail}` : detail;
+    }
+    console.error(`[client-bridge] tunnel 失败上报迟到（${requestId}）：${detail}`);
+    return { rejected: false };
   });
 
   server.handle(clientLinkSnapshot, () => ({

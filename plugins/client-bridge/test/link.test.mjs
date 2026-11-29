@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import net from "node:net";
 import test from "node:test";
+import { setImmediate } from "node:timers";
 import { createClientLink } from "./.build/server/link.js";
 import { waitFor } from "./util.mjs";
 
@@ -42,6 +43,16 @@ async function lastTunnel(events) {
   return await waitFor(() => events.filter((event) => event.type === "tunnel").at(-1), {
     message: "没有收到 tunnel 事件",
   });
+}
+
+/** mock timers 打开后 waitFor 的 setTimeout 不会自己走；用 setImmediate 推进真实 I/O。 */
+async function lastTunnelWithImmediate(events) {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    const event = events.filter((item) => item.type === "tunnel").at(-1);
+    if (event) return event;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error("没有收到 tunnel 事件");
 }
 
 async function readExact(socket, length) {
@@ -183,11 +194,65 @@ test("client-link.fail 拒绝等待中的连接并记录失败", { timeout: 1500
     rejected: true,
   });
   await assert.rejects(pending, /helper 拒绝连接/);
-  assert.deepEqual(fail({ requestId: event.requestId, message: "重复" }), { rejected: false });
+  // 未知 requestId 仍然不处理；同一 requestId 的迟到上报由下面的用例覆盖。
+  assert.deepEqual(fail({ requestId: "unknown", message: "无关上报" }), { rejected: false });
 
   const current = snapshot(handlers);
   assert.equal(current.recentTunnels[0].outcome, "failed");
   assert.equal(current.recentTunnels[0].error, "helper 拒绝连接");
+});
+
+test("helper 失败上报在提高后的超时窗口内到达时落到 pending", { timeout: 15000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { handlers, link } = createHarness();
+  t.after(() => link.close());
+  const c1 = subscribe(handlers, clientInput("c1"));
+
+  const pending = link.connect(TARGET);
+  const event = await lastTunnelWithImmediate(c1.events);
+  // 旧实现 3 秒就超时；推进 9 秒后仍应该在等 helper。
+  t.mock.timers.tick(9_000);
+  assert.deepEqual(
+    handlers.get("client-link.fail")({
+      requestId: event.requestId,
+      message: "host 代理握手超时",
+    }),
+    { rejected: true },
+  );
+  await assert.rejects(pending, /host 代理握手超时/);
+
+  const current = snapshot(handlers);
+  assert.equal(current.recentTunnels[0].outcome, "failed");
+  assert.equal(current.recentTunnels[0].error, "host 代理握手超时");
+});
+
+test("迟到的 client-link.fail 补写审计并写日志", { timeout: 15000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(console, "error", () => {});
+  const { handlers, link } = createHarness();
+  t.after(() => link.close());
+  const c1 = subscribe(handlers, clientInput("c1"));
+
+  const pending = link.connect(TARGET);
+  const event = await lastTunnelWithImmediate(c1.events);
+  t.mock.timers.tick(10_000);
+  await assert.rejects(pending, /等待 helper 连接超时/);
+
+  assert.deepEqual(
+    handlers.get("client-link.fail")({
+      requestId: event.requestId,
+      message: "host 代理拒绝连接 daemon：SOCKS5 返回码 5",
+    }),
+    { rejected: false },
+  );
+  const current = snapshot(handlers);
+  assert.equal(current.recentTunnels[0].outcome, "failed");
+  assert.match(current.recentTunnels[0].error, /等待 helper 连接超时/);
+  assert.match(current.recentTunnels[0].error, /SOCKS5 返回码 5/);
+  const logged = console.error.mock.calls.some((call) =>
+    call.arguments.some((argument) => String(argument).includes("SOCKS5 返回码 5")),
+  );
+  assert.equal(logged, true, "迟到失败没有写 daemon 日志");
 });
 
 test("没有订阅者时 connect 直接失败", { timeout: 15000 }, async (t) => {
