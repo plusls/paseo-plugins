@@ -37,7 +37,7 @@ paseo plugin install "$PWD/plugins/client-bridge"
 
 ## 启动 helper
 
-helper 不会随插件或 Paseo 自动启动。在**桌面客户端所在机器**打开终端，执行对应平台的一键命令。`start` 在前台运行，按 Ctrl+C 停止。
+helper 不会随插件或 Paseo 自动启动。在**桌面客户端所在机器**打开终端，执行对应平台的一键命令。Windows 上 `start` 会自动在后台启动，关闭 PowerShell 窗口不会停止 helper；macOS/Linux 上 `start` 在前台运行，按 Ctrl+C 停止。
 
 Windows PowerShell：
 
@@ -45,17 +45,19 @@ Windows PowerShell：
 irm https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.ps1 | iex
 ```
 
+Windows 上脚本会把 helper 的 stdout 和 stderr 写到 `<PASEO_HOME>\client-helper\helper-<时间>.out.log` 和 `helper-<时间>.err.log`，并在启动后打印这两个路径。
+
 macOS / Linux：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.sh | sh
 ```
 
-脚本只负责下载 `client-helper.cjs`、寻找 Paseo 或 Node、把动作交给 helper。生命周期逻辑全部在 helper 里：`start`、`status`、`stop`、`restart`。
+脚本只负责下载 `client-helper.cjs`、寻找 Paseo 或 Node、把动作交给 helper。生命周期逻辑全部在 helper 里：`start`、`status`、`stop`、`restart`。Windows 上 `start` 和 `restart` 由脚本放到后台运行；`status` 和 `stop` 仍在前台等待结果。
 
 ### 生命周期命令
 
-Windows 上 `irm | iex` 只会执行默认的 `start`。其他动作把下载内容包成 scriptblock，再把动作作为参数传进去：
+Windows 上 `irm | iex` 只会执行默认的 `start`。其他动作把下载内容包成 scriptblock，再把动作作为参数传进去。`start` 和 `restart` 在后台执行；`status` 和 `stop` 在前台执行：
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.ps1))) status
@@ -73,11 +75,11 @@ curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/c
 
 动作语义：
 
-- `start`：默认动作。已有实例的 `/health` 正常时打印 `already running` 并退出，不会启动第二个。`/health` 失败时不信任记录里的 PID，把 `ready.json` 当作残留清理后继续启动。两个 `start` 同时执行时用 `ready/start.lock` 串行化，拿不到锁的进程不会写出第二份 `ready.json`。
+- `start`：默认动作。Windows 上由启动脚本放到后台运行；macOS/Linux 上前台运行。已有实例的 `/health` 正常时打印 `already running` 并退出，不会启动第二个；Windows 后台启动时这条消息在 `helper-<时间>.out.log` 里。`/health` 失败时不信任记录里的 PID，把 `ready.json` 当作残留清理后继续启动。两个 `start` 同时执行时用 `ready/start.lock` 串行化，拿不到锁的进程不会写出第二份 `ready.json`。
 - `status`：读取 `ready.json`，打印 `running`、`stopped` 或 `not responding`，以及 pid、端口、版本、启动时间和 helper 发现的 ssh-agent 目标。不打印 token。
 - `stop`：只有通过 token 鉴权的 `/health` 确认了 PID 属于 helper，才向该 PID 发信号并等待退出，必要时强制结束。`/health` 失败时只清理 `ready.json`，不结束进程，避免 PID 被复用时错误地结束无关进程。Windows 上 `process.kill` 直接终止进程，残留的 `ready.json` 由 `stop` 清理。
-- `restart`：先 `stop` 再 `start`，和 `start` 一样在前台运行。
-- helper 在前台被 Ctrl+C、关闭终端（SIGHUP）或收到 SIGBREAK 时，会先删除自己写的 `ready.json` 再退出。
+- `restart`：先 `stop` 再 `start`。Windows 上由启动脚本放到后台运行，macOS/Linux 上前台运行。
+- macOS/Linux 上 helper 在前台被 Ctrl+C、关闭终端（SIGHUP）或收到 SIGBREAK 时，会先删除自己写的 `ready.json` 再退出。Windows 后台启动时关闭 PowerShell 窗口不会停止 helper，用 `stop` 停止。
 
 下载失败时，平台脚本会继续使用 `<PASEO_HOME>/client-helper/client-helper.cjs` 的本地副本，并打印警告；只有本地也没有副本时才报错退出。
 
@@ -101,6 +103,8 @@ helper 下载到 `<PASEO_HOME 或 ~/.paseo>/client-helper/client-helper.cjs`，�
 node ~/.paseo/client-helper/client-helper.cjs status
 node ~/.paseo/client-helper/client-helper.cjs start
 ```
+
+手动运行 `start` 仍是前台进程；需要后台运行时用上面的平台脚本。
 
 Windows 上如果没有 `node`，可以用 Paseo 的 Electron 运行时：
 

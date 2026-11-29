@@ -157,6 +157,7 @@ export function ClientBridgePanel({
   const activeClientId = snapshot?.activeClientId ?? bridge.activeClientId;
   const recentTunnels = snapshot?.recentTunnels ?? [];
   const servicePath = snapshot?.servicePath ?? null;
+  const platform = desktopBridgePlatform();
   const canStartHelper = desktopBridgeAvailable();
 
   return (
@@ -249,11 +250,13 @@ export function ClientBridgePanel({
         <View style={styles.section}>
           <Text style={styles.rowTitle}>启动 helper</Text>
           <Text style={styles.muted}>
-            在桌面客户端所在机器打开终端执行；Ctrl+C 停止。若设置了 PASEO_HOME，helper
-            和桌面应用必须使用同一个值。
+            {platform === "win32"
+              ? "在桌面客户端所在机器打开 PowerShell 执行；start 在后台运行，关闭窗口不会停止 helper，需要停止时用启动脚本的 stop 动作。"
+              : "在桌面客户端所在机器打开终端执行；start 在前台运行，按 Ctrl+C 停止。"}
+            若设置了 PASEO_HOME，helper 和桌面应用必须使用同一个值。
           </Text>
           <Text style={styles.code} selectable>
-            {startCommand(desktopBridgePlatform())}
+            {startCommand(platform)}
           </Text>
         </View>
       ) : null}
