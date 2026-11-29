@@ -6,10 +6,10 @@ ssh-agent 转发由独立的 [ssh-agent-bridge](../ssh-agent-bridge/README.md) �
 
 ## 组成
 
-- **插件 server**：跑在 daemon 上，维护已注册的桌面客户端，按订阅顺序选出活跃 client。插件加载时启动两个 listener：
+- **插件 server**：跑在 daemon 上，维护已注册的桌面客户端，按最后一次用户交互选出活跃 client；没有交互记录时按最后订阅。插件加载时启动两个 listener：
   - 一个常驻 TCP listener，监听 `127.0.0.1` 的随机端口，供 helper 回连并对接字节流；
   - 一个本机 link service，监听 Unix socket 或 Windows 命名管道，供其他 daemon 插件发起连接。
-- **插件 client**：跑在桌面客户端里，低频读取 helper 的 `ready.json`，调用 `/health` 确认可用后订阅到 daemon。收到 tunnel 事件后读取该 host 的本地 host 代理 SOCKS5 端口，请求 helper 的 `/tunnel`，失败时通过 `client-link.fail` 回报。
+- **插件 client**：跑在桌面客户端里，低频读取 helper 的 `ready.json`，调用 `/health` 确认可用后订阅到 daemon；监听桌面端的焦点、指针、键盘、滚轮、触摸和可见性变化，节流上报用户交互。收到 tunnel 事件后读取该 host 的本地 host 代理 SOCKS5 端口，请求 helper 的 `/tunnel`，失败时通过 `client-link.fail` 回报。
 - **client helper**：跑在桌面客户端所在机器上，是一个独立的 `client-helper.cjs`。它监听 `127.0.0.1`，连接本机的 `tcp`、`pipe`、`unix` 目标，并和 daemon 的常驻 listener 对接待转发的字节流。helper 不执行命令，也没有关闭接口。
 
 ## 使用前提
@@ -53,11 +53,11 @@ macOS / Linux：
 curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.sh | sh
 ```
 
-脚本只负责下载 `client-helper.cjs`、寻找 Paseo 或 Node、把动作交给 helper。生命周期逻辑全部在 helper 里：`start`、`status`、`stop`、`restart`。Windows 上 `start` 和 `restart` 由脚本放到后台运行；`status` 和 `stop` 仍在前台等待结果。
+脚本只负责下载 `client-helper.cjs`、寻找 Paseo 或 Node、把动作交给 helper。生命周期逻辑全部在 helper 里：`start`、`status`、`stop`、`restart`。Windows 上 `start` 和 `restart` 由 helper 的 `background` 动作转入后台运行；`status` 和 `stop` 仍在前台等待结果。
 
 ### 生命周期命令
 
-Windows 上 `irm | iex` 只会执行默认的 `start`。其他动作把下载内容包成 scriptblock，再把动作作为参数传进去。`start` 和 `restart` 在后台执行；`status` 和 `stop` 在前台执行：
+Windows 上 `irm | iex` 只会执行默认的 `start`。其他动作把下载内容包成 scriptblock，再把动作作为参数传进去。`start` 和 `restart` 通过 helper 的 `background` 动作转入后台执行；`status` 和 `stop` 在前台执行：
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.ps1))) status
@@ -75,10 +75,10 @@ curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/c
 
 动作语义：
 
-- `start`：默认动作。Windows 上由启动脚本放到后台运行；macOS/Linux 上前台运行。已有实例的 `/health` 正常时打印 `already running` 并退出，不会启动第二个；Windows 后台启动时这条消息在 `helper-<时间>.out.log` 里。`/health` 失败时不信任记录里的 PID，把 `ready.json` 当作残留清理后继续启动。两个 `start` 同时执行时用 `ready/start.lock` 串行化，拿不到锁的进程不会写出第二份 `ready.json`。
+- `start`：默认动作。Windows 上由 helper 的 `background` 动作转入后台运行；macOS/Linux 上前台运行。已有实例的 `/health` 正常时打印 `already running` 并退出，不会启动第二个；Windows 后台启动时这条消息在 `helper-<时间>.out.log` 里。`/health` 失败时不信任记录里的 PID，把 `ready.json` 当作残留清理后继续启动。两个 `start` 同时执行时用 `ready/start.lock` 串行化，拿不到锁的进程不会写出第二份 `ready.json`。
 - `status`：读取 `ready.json`，打印 `running`、`stopped` 或 `not responding`，以及 pid、端口、版本、启动时间和 helper 发现的 ssh-agent 目标。不打印 token。
 - `stop`：只有通过 token 鉴权的 `/health` 确认了 PID 属于 helper，才向该 PID 发信号并等待退出，必要时强制结束。`/health` 失败时只清理 `ready.json`，不结束进程，避免 PID 被复用时错误地结束无关进程。Windows 上 `process.kill` 直接终止进程，残留的 `ready.json` 由 `stop` 清理。
-- `restart`：先 `stop` 再 `start`。Windows 上由启动脚本放到后台运行，macOS/Linux 上前台运行。
+- `restart`：先 `stop` 再 `start`。Windows 上由 helper 的 `background` 动作转入后台运行，macOS/Linux 上前台运行。
 - macOS/Linux 上 helper 在前台被 Ctrl+C、关闭终端（SIGHUP）或收到 SIGBREAK 时，会先删除自己写的 `ready.json` 再退出。Windows 后台启动时关闭 PowerShell 窗口不会停止 helper，用 `stop` 停止。
 
 下载失败时，平台脚本会继续使用 `<PASEO_HOME>/client-helper/client-helper.cjs` 的本地副本，并打印警告；只有本地也没有副本时才报错退出。
@@ -149,18 +149,21 @@ daemon 插件通过本机 link service 请求通道。server 在插件加载时�
 
 协议很短：
 
-1. 调用方连接 socket，写入 4 字节大端长度和 JSON 请求 `{ target, requestedBy, clientId? }`，请求体上限 4 KiB。`clientId` 是目标上报方的 helperId；带上它时只使用该 helper 的通道，不带时使用当前活跃 client。
-2. server 校验 target，调用内部 `connect()`，等待 helper 配对。
-3. 成功时 server 写回 1 字节 `1`，之后双向转发原始字节；失败时写回 1 字节 `0`、2 字节大端长度和 UTF-8 错误文本，然后关闭。
+1. 调用方连接 socket，写入 4 字节大端长度和 JSON 请求，请求体上限 4 KiB。tunnel 请求是 `{ target, requestedBy, clientId? }`；查询活跃 client 是 `{ query: "active-client" }`。
+2. 查询请求立即返回 1 字节 `1`、2 字节大端长度和 JSON `{ activeClientId: string | null }`，然后关闭连接。失败时与 tunnel 一样返回 1 字节 `0`、2 字节长度和错误文本。
+3. tunnel 请求先校验 target，调用内部 `connect()`，等待 helper 配对。
+4. tunnel 成功时 server 写回 1 字节 `1`，之后双向转发原始字节；失败时写回 1 字节 `0`、2 字节大端长度和 UTF-8 错误文本，然后关闭。
 
-调用方在配对完成前断开时，server 会取消这次 tunnel；配对完成后调用方只半关闭写端时，通道继续保留，回复仍然可以传回去。不带 `clientId` 的请求交给最后订阅的 client；`requestedBy` 只用于审计和面板展示，不参与权限判断。
+`clientId` 是目标上报方的 helperId；带上它时只使用该 helper 的通道，不带时使用当前活跃 client。活跃 client 按最后一次用户交互选择，没有交互记录时按最后订阅。`requestedBy` 只用于审计和面板展示，不参与权限判断。
+
+调用方在配对完成前断开时，server 会取消这次 tunnel；配对完成后调用方只半关闭写端时，通道继续保留，回复仍然可以传回去。
 
 link service 的 socket 目录要求是当前用户拥有的 0700 真实目录，符号链接会被拒绝；Windows 使用命名管道的默认访问控制。安全模型假定 Paseo 插件可信，其他 OS 用户和网页不可信。
 
 ## 工作原理
 
 1. helper 启动后监听 `127.0.0.1` 的随机端口，生成 32 字节随机 token，把端口、PID、token、启动时间和本机 ssh-agent 目标原子写入 `ready.json`。
-2. 桌面客户端插件低频读取 `ready.json`，用 token 调用 `/health`，成功后以 helper 的 `helperId` 作为 `clientId` 订阅 `client-link.tunnel`，成为 daemon 上的活跃 client。
+2. 桌面客户端插件低频读取 `ready.json`，用 token 调用 `/health`，成功后以 helper 的 `helperId` 作为 `clientId` 订阅 `client-link.tunnel`，注册为 daemon 上的 client。桌面端监听焦点、指针、键盘、滚轮、触摸和可见性变化，节流上报用户交互；daemon 按最后一次交互选择活跃 client，没有交互记录时按最后订阅。
 3. 插件加载时就在 `127.0.0.1` 上启动常驻 TCP listener。daemon 插件通过 link service 请求目标时，本插件为这次转发生成一次性 ticket 和 32 字节 ack，把 `{ requestId, target, requestedBy, port, ticket, ack }` 推给对应的 client。
 4. 桌面客户端把同一份信息 POST 到 helper 的 `/tunnel`，并带上桌面端为该 host 维护的本地 SOCKS5 端口（如果存在）。helper 先连接目标，再连接 daemon：有 SOCKS5 端口时先连本机代理，用 `CONNECT 127.0.0.1:<port>` 让代理在 daemon 宿主侧打开 listener；没有时直接连 `127.0.0.1:<port>`。连接建立后写出 ticket，daemon 按 ticket 找到请求后写回 ack。
 5. helper 用 `timingSafeEqual` 校验 ack，确认对端确实是 daemon 且目标仍然存活后，向 daemon 写 1 字节确认。daemon 收到确认才把通道交给调用方，避免目标在握手窗口断开时调用方拿到一条已经失效的通道。校验失败或确认前断开都返回错误并清理；配对前有超时。
@@ -178,17 +181,24 @@ Paseo 插件本身是可信的。helper 防的是其他 OS 用户、网页和误
 - helper 只连接可信插件给它的 raw target，不做路径白名单
 - link service 只接受本机同用户连接，请求体有大小限制，socket 目录拒绝符号链接
 
-接受的边界：同一用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service。token 不进入日志、审计事件或面板；面板只显示 helper 状态和最近的 tunnel 记录。helper 使用桌面端 host 代理的本地 SOCKS5 回连 daemon，该代理只接受与桌面应用同一用户的进程，因此 helper 必须和桌面应用运行在同一用户下。
+接受的边界：同一用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service。token 不进入日志、审计事件或面板；面板只显示 helper 状态、client 注册和 tunnel 记录。helper 使用桌面端 host 代理的本地 SOCKS5 回连 daemon，该代理只接受与桌面应用同一用户的进程，因此 helper 必须和桌面应用运行在同一用户下。
 
 ## 面板
 
-安装插件后，在 Paseo 的 workspace 面板里打开 `Client Bridge`：
+安装插件后，在 Paseo 的 workspace 面板里打开 `Client Bridge`。面板分成两部分：
 
-- helper 是否就绪、端口、PID、版本、启动时间
+本机 helper：
+
+- helper 是否就绪、端口、PID、版本、启动时间、`helperId`
 - 该 host 的本地 host 代理状态和 SOCKS5 端口；未初始化时可以打开一次内置浏览器完成初始化
-- link service 的 socket 路径
-- 当前活跃 client 和所有已注册 client
-- 最近的 tunnel 审计：`requestedBy`、目标、时间、结果和错误
+- 需要时显示当前平台的 helper 启动命令
+
+daemon 端：
+
+- link service 的 socket 路径、本机 helper 是否已注册为 client
+- 当前活跃 client，以及活跃 client 的选择依据
+- 所有已注册 client，标记本机和活跃项，显示注册时间和最后交互时间
+- daemon 插件发起的 tunnel 审计：`requestedBy` 是发起方 daemon 插件，`clientId` 是实际执行 tunnel 的 helper，另有目标、时间、结果和错误
 
 ## 相关插件
 
