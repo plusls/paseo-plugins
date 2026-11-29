@@ -66,7 +66,8 @@ function pillLabel(snapshot: HeadroomSnapshot): string {
     case "unavailable":
       return "不可用";
     case "no_usage":
-      return "";
+      // 此时 pill 隐藏，但 Paseo 校验 update 时不允许 label 为空字符串
+      return "无数据";
   }
 }
 
