@@ -74,7 +74,7 @@ link service 的路径由 client-bridge 决定，本插件按同一规则计算�
 ## 限制
 
 - 只在 Paseo 桌面客户端里工作
-- daemon 与桌面客户端必须 localhost 互通；远程 daemon 需要额外中继，当前未实现
+- 远程 daemon 通过 client-bridge 的 host 代理回连：桌面端需要先为该 host 初始化 host 代理（在该 host 的 workspace 里打开一次内置浏览器）。daemon 与客户端在同一台机器、localhost 互通时不需要代理
 - 注入只影响插件加载后新启动的 agent 和终端；已经在运行的进程保留原来的 `SSH_AUTH_SOCK`。终端包括应用里的新终端和终端 profile、CLI/SDK/插件创建的终端，以及 `paseo.json` 脚本、服务和 worktree 终端
 - 同一 daemon 同时只有一个活跃目标，最后上报的 helper 生效
 - 依赖 client-bridge 的 link service 协议，两者需要一起升级
