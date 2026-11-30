@@ -420,6 +420,10 @@ export async function maintainHostProxy(
     if (options.signal?.aborted) {
       return { state: "waiting", message: "插件实例已经停止，放弃本轮检查" };
     }
+    // 已经发出的 ensure 不需要中止：它和退出清理发出的 releaseHostProxy 走同一条 IPC 通道，主进程按到达顺序处理。
+    // 上游 packages/desktop/src/features/browser-proxy/internal/proxy-manager.ts 在 listen 完成后的微任务里就把 listener
+    // 挂到条目上，早于下一条 IPC 消息被处理，release 一定能关掉它；建隧道的各个 await 之后也会检查条目是否已释放。
+    // release 恰好落在配置会话那一步时，上游那里没有 disposed 检查，只会多一次过期的 ready 状态广播和一条过期的会话代理设置。
     const next = await bridge.ensureHostProxy({
       serverId,
       target: routing.target,
