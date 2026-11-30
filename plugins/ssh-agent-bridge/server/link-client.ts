@@ -1,7 +1,10 @@
 import { connect, type Socket } from "node:net";
 import type { ClientTarget } from "../shared/target";
 
-const LINK_TIMEOUT_MS = 5_000;
+// daemon 对一次 tunnel 最多等 10 秒（client-bridge/server/link.ts 的 TUNNEL_TIMEOUT_MS），等 helper
+// 经客户端 host 代理回连；这里必须比它长，否则 daemon 还在等的正常慢路径会先被 ssh-agent 这边判成失败。
+// 2 秒余量留给 daemon 把超时结果写回来。
+const LINK_TIMEOUT_MS = 12_000;
 const ACTIVE_CLIENT_TIMEOUT_MS = 2_000;
 const QUERY_ERROR_LIMIT = 500;
 
