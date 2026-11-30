@@ -55,7 +55,7 @@ export function desktopBridgeAvailable(): boolean {
 
 /**
  * Paseo 桌面端为远程 host 起的本地 SOCKS5。它由 host-proxy.ts 每轮检查并按需启动，用户打开内置浏览器时
- * 也会创建；一直存活到 Paseo 退出或 host 从 host 列表移除。
+ * 也会创建；释放时机见 plugins/client-bridge/README.md 的“host 代理的自动启动”。
  * 有了它，helper 才能从 client 机器访问 daemon 宿主上的 loopback listener。
  */
 export async function readHostProxyStatus(serverId: string): Promise<HostProxyStatus | null> {

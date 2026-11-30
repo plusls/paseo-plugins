@@ -3,6 +3,9 @@ import test from "node:test";
 import {
   classifyHostProxyRouting,
   maintainHostProxy,
+  readHostProxyBridge,
+  readHostRuntimeStore,
+  releaseHostProxyIfHostGone,
 } from "./.build/client/host-proxy.js";
 
 const SERVER_ID = "srv_classify";
@@ -242,8 +245,60 @@ test("找不到可用连接或连接字段不完整时等待", () => {
   );
 });
 
+test("校验桌面端对象的形状：缺任何一个 host 代理方法都当作不可用", () => {
+  const method = async () => null;
+  const full = {
+    browser: { getHostProxyStatus: method, ensureHostProxy: method, releaseHostProxy: method },
+  };
+  assert.ok(readHostProxyBridge(full));
+
+  const cases = [
+    ["paseoDesktop 不是对象", undefined],
+    ["没有 browser", {}],
+    ["缺少 ensureHostProxy", { browser: { getHostProxyStatus: method, releaseHostProxy: method } }],
+    ["缺少 releaseHostProxy", { browser: { getHostProxyStatus: method, ensureHostProxy: method } }],
+    ["方法不是函数", { browser: { ...full.browser, getHostProxyStatus: true } }],
+  ];
+  for (const [name, desktop] of cases) {
+    assert.equal(readHostProxyBridge(desktop), null, name);
+  }
+
+  const store = { getHosts: () => [], getSnapshot: () => null };
+  assert.equal(readHostRuntimeStore(store), store);
+  assert.equal(readHostRuntimeStore(undefined), null);
+  assert.equal(readHostRuntimeStore({ getHosts: () => [] }), null, "缺少 getSnapshot");
+});
+
+// ---------- maintainHostProxy ----------
+
+// 同一个 host 保存的第二条 relay 连接，用来模拟用户在 Paseo 里切换活跃连接。
+const BACKUP_CONNECTION = {
+  id: "conn-relay-backup",
+  type: "relay",
+  relayEndpoint: "backup.example:443",
+  daemonPublicKeyB64: "BACKUP_KEY",
+};
+const BACKUP_ACTIVE = { type: "relay", endpoint: BACKUP_CONNECTION.relayEndpoint, display: "relay" };
+
+function backupTarget(serverId) {
+  return {
+    type: "relay",
+    serverId,
+    relayEndpoint: BACKUP_CONNECTION.relayEndpoint,
+    daemonPublicKeyB64: BACKUP_CONNECTION.daemonPublicKeyB64,
+  };
+}
+
 function relayHost(serverId) {
   return { serverId, label: "pve", connections: [{ ...RELAY_CONNECTION }] };
+}
+
+function twoRelayHost(serverId) {
+  return {
+    serverId,
+    label: "pve",
+    connections: [{ ...RELAY_CONNECTION }, { ...BACKUP_CONNECTION }],
+  };
 }
 
 function onlineSnapshot(serverId, overrides = {}) {
@@ -254,6 +309,17 @@ function onlineSnapshot(serverId, overrides = {}) {
     connectionStatus: "online",
     ...overrides,
   };
+}
+
+function offlineSnapshotFields() {
+  return { connectionStatus: "offline", activeConnection: null, activeConnectionId: null };
+}
+
+/** 把 snapshot 原地切到备用连接；online 为 false 时停在 connecting，对应 Paseo 切换过程中短暂的状态。 */
+function switchToBackup(snapshot, { online = true } = {}) {
+  snapshot.activeConnection = BACKUP_ACTIVE;
+  snapshot.activeConnectionId = BACKUP_CONNECTION.id;
+  snapshot.connectionStatus = online ? "online" : "connecting";
 }
 
 function proxySnapshot(serverId, overrides = {}) {
@@ -268,80 +334,88 @@ function proxySnapshot(serverId, overrides = {}) {
 }
 
 /**
- * 安装假的 globalThis.__paseoHostRuntimeStore 和 globalThis.paseoDesktop，返回调用记录。
- * 默认是远程 relay host 在线、代理尚未启动、ensure 成功。
- * store / desktop / host / snapshot 传 null 表示显式置空；browser 覆盖桥的两个方法。
+ * 搭一套假的桌面端，返回 host 代理函数用的 runtime 和调用记录。默认是远程 relay host 在线、代理尚未启动、ensure 成功。
+ * - host 传 null 表示这个 serverId 不在 host 列表里。
+ * - snapshot 是 getSnapshot 返回的对象，测试原地修改它来模拟连接状态变化。
+ * - store / bridge 传值则整个替换（null 表示桌面端没有这个对象）；browser 覆盖桥的三个方法，未覆盖的保持默认。
  */
-function installHost(t, serverId, options = {}) {
-  const calls = { status: 0, ensure: [] };
+function createDesktop(serverId, options = {}) {
+  const calls = { status: 0, ensure: [], release: [] };
   const browser = options.browser ?? {};
-  const host = options.host === undefined ? relayHost(serverId) : options.host;
-  const snapshot =
-    options.snapshot === undefined ? onlineSnapshot(serverId) : options.snapshot;
-  globalThis.__paseoHostRuntimeStore =
+  const snapshot = options.snapshot === undefined ? onlineSnapshot(serverId) : options.snapshot;
+  const hosts = options.host === null ? [] : [options.host ?? relayHost(serverId)];
+  const store =
     "store" in options
       ? options.store
       : {
-          getHosts: () => (host === null ? [] : [host]),
+          getHosts: () => hosts,
           getSnapshot: (id) => (id === serverId ? snapshot : null),
         };
-  globalThis.paseoDesktop =
-    "desktop" in options
-      ? options.desktop
+  const bridge =
+    "bridge" in options
+      ? options.bridge
       : {
-          browser: {
-            getHostProxyStatus: async (id) => {
-              calls.status += 1;
-              return await (browser.getHostProxyStatus?.(id) ?? null);
-            },
-            ensureHostProxy: async (input) => {
-              calls.ensure.push(input);
-              return await (browser.ensureHostProxy?.(input) ?? proxySnapshot(serverId));
-            },
+          getHostProxyStatus: async (id) => {
+            calls.status += 1;
+            return browser.getHostProxyStatus ? await browser.getHostProxyStatus(id) : null;
+          },
+          ensureHostProxy: async (input) => {
+            calls.ensure.push(input);
+            return browser.ensureHostProxy
+              ? await browser.ensureHostProxy(input)
+              : proxySnapshot(serverId);
+          },
+          releaseHostProxy: async (id) => {
+            calls.release.push(id);
+            if (browser.releaseHostProxy) await browser.releaseHostProxy(id);
           },
         };
-  t.after(() => {
-    delete globalThis.__paseoHostRuntimeStore;
-    delete globalThis.paseoDesktop;
-  });
-  return calls;
+  return { calls, snapshot, runtime: { readBridge: () => bridge, readStore: () => store } };
 }
 
-test("远程 host 在线且代理未启动时自动启动", async (t) => {
-  const serverId = "srv_auto_start";
-  const calls = installHost(t, serverId);
+/** 代理“一定不应被 ensure”的 browser：被调用时抛错，断言失败时能看到是哪一轮。 */
+function ensureMustNotRun(status) {
+  return async () => {
+    throw new Error(`${status} 时不应调用 ensureHostProxy`);
+  };
+}
 
-  assert.deepEqual(await maintainHostProxy(serverId), { state: "ready", socksPort: 41234 });
-  assert.equal(calls.status, 1);
-  assert.deepEqual(calls.ensure, [{ serverId, target: relayTarget(serverId) }]);
+test("远程 host 在线且代理未启动时自动启动", async () => {
+  const serverId = "srv_auto_start";
+  const desktop = createDesktop(serverId);
+
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.equal(desktop.calls.status, 1);
+  assert.deepEqual(desktop.calls.ensure, [{ serverId, target: relayTarget(serverId) }]);
 });
 
-test("代理已在运行时只查询状态，不重复启动", async (t) => {
+test("代理已在运行时只查询状态，不重复启动", async () => {
   const serverId = "srv_already_running";
   for (const status of ["ready", "reconnecting", "connecting"]) {
-    const calls = installHost(t, serverId, {
+    const desktop = createDesktop(serverId, {
       browser: {
         getHostProxyStatus: async () => proxySnapshot(serverId, { status }),
-        ensureHostProxy: async () => {
-          throw new Error(`${status} 时不应调用 ensureHostProxy`);
-        },
+        ensureHostProxy: ensureMustNotRun(status),
       },
     });
     assert.deepEqual(
-      await maintainHostProxy(serverId),
+      await maintainHostProxy(serverId, desktop.runtime),
       { state: "ready", socksPort: 41234 },
       `${status} 且有端口时应直接复用`,
     );
-    assert.equal(calls.ensure.length, 0);
+    assert.equal(desktop.calls.ensure.length, 0);
   }
 });
 
-test("状态为 error 时重新 ensure，恢复后回到 ready", async (t) => {
+test("状态为 error 时重新 ensure，恢复后回到 ready", async () => {
   const serverId = "srv_error_retry";
   let relayReachable = false;
-  // 模拟主进程里的代理 entry：端口已分配但 tunnel 连不上时状态是 error，ensure 成功才会变回 ready。
+  // 模拟主进程里的代理条目：端口已分配但 tunnel 连不上时状态是 error，ensure 成功才会变回 ready。
   let mainState = { status: "error", error: "relay 不可达" };
-  const calls = installHost(t, serverId, {
+  const desktop = createDesktop(serverId, {
     browser: {
       getHostProxyStatus: async () => proxySnapshot(serverId, mainState),
       ensureHostProxy: async () => {
@@ -351,53 +425,170 @@ test("状态为 error 时重新 ensure，恢复后回到 ready", async (t) => {
     },
   });
 
-  assert.deepEqual(await maintainHostProxy(serverId), { state: "error", message: "relay 不可达" });
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "error",
+    message: "relay 不可达",
+  });
   relayReachable = true;
-  assert.deepEqual(await maintainHostProxy(serverId), { state: "ready", socksPort: 41234 });
-  assert.equal(calls.ensure.length, 2);
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.equal(desktop.calls.ensure.length, 2);
 
   // 恢复之后只查状态，不再 ensure。
-  assert.deepEqual(await maintainHostProxy(serverId), { state: "ready", socksPort: 41234 });
-  assert.equal(calls.ensure.length, 2);
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.equal(desktop.calls.ensure.length, 2);
   assert.equal(
-    calls.ensure.some((input) => "forceReconnect" in input),
+    desktop.calls.ensure.some((input) => "forceReconnect" in input),
     false,
     "host 一直在线的重试不带 forceReconnect",
   );
 });
 
-test("host 恢复上线后的那一轮带 forceReconnect，之后不再重复 ensure", async (t) => {
+test("host 恢复上线、tunnel 已断开时那一轮带 forceReconnect 重建，之后不再重复 ensure", async () => {
   const serverId = "srv_recover";
-  const snapshot = onlineSnapshot(serverId, {
-    connectionStatus: "offline",
-    activeConnection: null,
-    activeConnectionId: null,
-  });
-  const calls = installHost(t, serverId, {
-    snapshot,
-    // 对应 daemon 重启、relay 断线后的典型状态：listener 和端口还在，tunnel 已经断开。
+  // 对应 daemon 重启、relay 断线后的典型状态：listener 和端口还在，tunnel 已经断开，等下一次 ensure 重建。
+  let tunnelStatus = "reconnecting";
+  const desktop = createDesktop(serverId, {
     browser: {
-      getHostProxyStatus: async () => proxySnapshot(serverId, { status: "reconnecting" }),
+      getHostProxyStatus: async () => proxySnapshot(serverId, { status: tunnelStatus }),
+      ensureHostProxy: async () => {
+        tunnelStatus = "ready";
+        return proxySnapshot(serverId);
+      },
     },
   });
+  Object.assign(desktop.snapshot, offlineSnapshotFields());
 
-  assert.equal((await maintainHostProxy(serverId)).state, "waiting");
-  assert.equal(calls.status, 0, "host 离线时连状态都不用查");
-  assert.equal(calls.ensure.length, 0, "host 离线时不应启动");
+  assert.equal((await maintainHostProxy(serverId, desktop.runtime)).state, "waiting");
+  assert.equal(desktop.calls.status, 0, "host 离线时连状态都不用查");
+  assert.equal(desktop.calls.ensure.length, 0, "host 离线时不应启动");
 
-  Object.assign(snapshot, onlineSnapshot(serverId));
-  assert.deepEqual(await maintainHostProxy(serverId), { state: "ready", socksPort: 41234 });
-  assert.deepEqual(calls.ensure, [
+  Object.assign(desktop.snapshot, onlineSnapshot(serverId));
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.deepEqual(desktop.calls.ensure, [
     { serverId, target: relayTarget(serverId), forceReconnect: true },
   ]);
 
-  assert.deepEqual(await maintainHostProxy(serverId), { state: "ready", socksPort: 41234 });
-  assert.equal(calls.ensure.length, 1, "恢复之后不应每轮都 forceReconnect");
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.equal(desktop.calls.ensure.length, 1, "恢复之后不应每轮都 forceReconnect");
 });
 
-test("本机 host 不启动 host 代理", async (t) => {
+test("host 恢复上线时 tunnel 已经是 ready（Paseo 的浏览器桥刚强制重连过）就不再强制重连", async () => {
+  const serverId = "srv_recover_tracked";
+  // 这个 host 打开过内置浏览器，Paseo 自己的恢复逻辑在 host 上线的瞬间已经 forceReconnect 过一次；
+  // 5 秒一次的轮询晚到的这一轮如果再来一次，会把刚建好的 tunnel 和上面的流再断一次。
+  const desktop = createDesktop(serverId, {
+    browser: {
+      getHostProxyStatus: async () => proxySnapshot(serverId),
+      ensureHostProxy: ensureMustNotRun("tunnel 已就绪"),
+    },
+  });
+  Object.assign(desktop.snapshot, offlineSnapshotFields());
+  assert.equal((await maintainHostProxy(serverId, desktop.runtime)).state, "waiting");
+
+  Object.assign(desktop.snapshot, onlineSnapshot(serverId));
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.equal(desktop.calls.status, 1, "恢复后仍要查一次状态");
+});
+
+test("活跃连接切换后把新 target 交给主进程，即使两次轮询看到的都是 online", async () => {
+  const serverId = "srv_switch_target";
+  // 主进程里的条目按最近一次 ensure 的 target 重连；还没 ensure 过时条目不存在。
+  let entryTarget = null;
+  const desktop = createDesktop(serverId, {
+    host: twoRelayHost(serverId),
+    browser: {
+      getHostProxyStatus: async () => (entryTarget === null ? null : proxySnapshot(serverId)),
+      ensureHostProxy: async (input) => {
+        entryTarget = input.target;
+        return proxySnapshot(serverId);
+      },
+    },
+  });
+
+  await maintainHostProxy(serverId, desktop.runtime);
+  assert.deepEqual(entryTarget, relayTarget(serverId));
+  assert.equal(desktop.calls.ensure.length, 1);
+
+  // Paseo 切连接时会短暂经过 connecting，5 秒一次的轮询可以直接看到切换前后的 online。
+  switchToBackup(desktop.snapshot);
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.deepEqual(desktop.calls.ensure.slice(1), [{ serverId, target: backupTarget(serverId) }]);
+  assert.deepEqual(entryTarget, backupTarget(serverId));
+
+  // target 没再变时回到只查状态。
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.equal(desktop.calls.ensure.length, 2);
+});
+
+test("轮询看到切换过程中的 connecting 时，上线后用新 target ensure", async () => {
+  const serverId = "srv_switch_seen_connecting";
+  const desktop = createDesktop(serverId, { host: twoRelayHost(serverId) });
+
+  await maintainHostProxy(serverId, desktop.runtime);
+  switchToBackup(desktop.snapshot, { online: false });
+  assert.equal((await maintainHostProxy(serverId, desktop.runtime)).state, "waiting");
+
+  desktop.snapshot.connectionStatus = "online";
+  await maintainHostProxy(serverId, desktop.runtime);
+  assert.deepEqual(desktop.calls.ensure, [
+    { serverId, target: relayTarget(serverId) },
+    { serverId, target: backupTarget(serverId), forceReconnect: true },
+  ]);
+});
+
+test("切到本机直连再切回同一个远程连接时不算 target 变化", async () => {
+  const serverId = "srv_switch_local_back";
+  const desktop = createDesktop(serverId, {
+    snapshot: onlineSnapshot(serverId, { connectionStatus: "connecting" }),
+    browser: {
+      getHostProxyStatus: async () => proxySnapshot(serverId),
+      ensureHostProxy: ensureMustNotRun("target 没变且 tunnel 就绪"),
+    },
+  });
+  // 远程连接还在，只是还没连上：这一轮记下 target。
+  assert.equal((await maintainHostProxy(serverId, desktop.runtime)).state, "waiting");
+
+  // 用户切到本机连接：不需要代理。
+  Object.assign(desktop.snapshot, {
+    activeConnection: { type: "directSocket", endpoint: "/tmp/daemon.sock", display: "socket" },
+    activeConnectionId: "conn-sock",
+    connectionStatus: "online",
+  });
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), { state: "not-needed" });
+
+  // 又切回原来的远程连接：代理还在、target 相同，只查状态。
+  Object.assign(desktop.snapshot, onlineSnapshot(serverId));
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.equal(desktop.calls.status, 1);
+});
+
+test("本机 host 不启动 host 代理", async () => {
   const serverId = "srv_local";
-  const calls = installHost(t, serverId, {
+  const desktop = createDesktop(serverId, {
     host: {
       serverId,
       label: "localhost",
@@ -409,35 +600,41 @@ test("本机 host 不启动 host 代理", async (t) => {
     }),
   });
 
-  assert.deepEqual(await maintainHostProxy(serverId), { state: "not-needed" });
-  assert.equal(calls.status, 0);
-  assert.equal(calls.ensure.length, 0);
+  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), { state: "not-needed" });
+  assert.equal(desktop.calls.status, 0);
+  assert.equal(desktop.calls.ensure.length, 0);
+  assert.equal(desktop.calls.release.length, 0);
 });
 
-test("桌面端还没有这个 host 时等待", async (t) => {
+test("桌面端还没有这个 host 时等待，不启动也不释放", async () => {
   const serverId = "srv_missing_host";
-  const calls = installHost(t, serverId, { host: null });
+  const desktop = createDesktop(serverId, { host: null });
 
-  const outcome = await maintainHostProxy(serverId);
+  const outcome = await maintainHostProxy(serverId, desktop.runtime);
   assert.equal(outcome.state, "waiting");
   assert.match(outcome.message, /还没有这个 host/);
-  assert.equal(calls.ensure.length, 0);
+  assert.equal(desktop.calls.status, 0);
+  assert.equal(desktop.calls.ensure.length, 0);
+  assert.equal(desktop.calls.release.length, 0);
 });
 
-test("桌面桥或 host runtime store 不可用、结构不符时返回 unsupported", async (t) => {
+test("桌面端不提供 host 代理接口或 host runtime store 时返回 unsupported", async () => {
   const cases = [
-    { name: "没有 preload 桥", options: () => ({ desktop: null }), expect: /不提供 host 代理接口/ },
-    {
-      name: "桥缺少 ensureHostProxy",
-      options: () => ({ desktop: { browser: { getHostProxyStatus: async () => null } } }),
-      expect: /不提供 host 代理接口/,
-    },
-    { name: "没有 host runtime store", options: () => ({ store: null }), expect: /host runtime store/ },
-    {
-      name: "store 缺少 getSnapshot",
-      options: () => ({ store: { getHosts: () => [] } }),
-      expect: /host runtime store/,
-    },
+    { name: "没有 preload 桥", options: { bridge: null }, expect: /不提供 host 代理接口/ },
+    { name: "没有 host runtime store", options: { store: null }, expect: /host runtime store/ },
+  ];
+  for (const [index, item] of cases.entries()) {
+    const serverId = `srv_no_endpoint_${index}`;
+    const desktop = createDesktop(serverId, item.options);
+    const outcome = await maintainHostProxy(serverId, desktop.runtime);
+    assert.equal(outcome.state, "unsupported", item.name);
+    assert.match(outcome.message, item.expect, item.name);
+    assert.deepEqual(desktop.calls, { status: 0, ensure: [], release: [] }, item.name);
+  }
+});
+
+test("host runtime store 读不出来或结构不符时返回 unsupported", async () => {
+  const cases = [
     {
       name: "getHosts 返回的不是数组",
       options: () => ({ store: { getHosts: () => ({}), getSnapshot: () => null } }),
@@ -477,16 +674,18 @@ test("桌面桥或 host runtime store 不可用、结构不符时返回 unsuppor
   ];
 
   for (const [index, item] of cases.entries()) {
-    // 每个用例用独立的 serverId，避免上一轮的连接状态影响判定。
+    // 每个用例用独立的 serverId，避免上一轮的观察记录影响判定。
     const serverId = `srv_broken_${index}`;
-    installHost(t, serverId, item.options(serverId));
-    const outcome = await maintainHostProxy(serverId);
+    const desktop = createDesktop(serverId, item.options(serverId));
+    const outcome = await maintainHostProxy(serverId, desktop.runtime);
     assert.equal(outcome.state, "unsupported", item.name);
     assert.match(outcome.message, item.expect, item.name);
+    assert.equal(desktop.calls.ensure.length, 0, item.name);
+    assert.equal(desktop.calls.release.length, 0, item.name);
   }
 });
 
-test("ensure 返回异常或抛错时报告 error", async (t) => {
+test("ensure 返回异常或抛错时报告 error", async () => {
   const cases = [
     { name: "空结果", ensureHostProxy: async () => null, expect: /意外的结果/ },
     {
@@ -505,12 +704,71 @@ test("ensure 返回异常或抛错时报告 error", async (t) => {
 
   for (const [index, item] of cases.entries()) {
     const serverId = `srv_bad_reply_${index}`;
-    const calls = installHost(t, serverId, {
-      browser: { getHostProxyStatus: async () => null, ensureHostProxy: item.ensureHostProxy },
-    });
-    const outcome = await maintainHostProxy(serverId);
+    const desktop = createDesktop(serverId, { browser: { ensureHostProxy: item.ensureHostProxy } });
+    const outcome = await maintainHostProxy(serverId, desktop.runtime);
     assert.equal(outcome.state, "error", item.name);
     assert.match(outcome.message, item.expect, item.name);
-    assert.equal(calls.ensure.length, 1, item.name);
+    assert.equal(desktop.calls.ensure.length, 1, item.name);
   }
+});
+
+// ---------- releaseHostProxyIfHostGone ----------
+
+test("插件退出时 host 已不在列表里就释放它的 host 代理", async () => {
+  const serverId = "srv_release_gone";
+  const desktop = createDesktop(serverId, { host: null });
+
+  await releaseHostProxyIfHostGone(serverId, desktop.runtime);
+  assert.deepEqual(desktop.calls.release, [serverId]);
+});
+
+test("插件退出时 host 还在列表里就不释放，留给下一个插件实例复用", async () => {
+  const serverId = "srv_release_kept";
+  const desktop = createDesktop(serverId);
+
+  await releaseHostProxyIfHostGone(serverId, desktop.runtime);
+  assert.deepEqual(desktop.calls.release, []);
+});
+
+test("判断不了 host 是否还在时不释放", async () => {
+  const cases = [
+    { name: "没有 preload 桥", options: { bridge: null } },
+    { name: "没有 host runtime store", options: { store: null } },
+    {
+      name: "getHosts 抛错",
+      options: {
+        store: {
+          getHosts: () => {
+            throw new Error("boom");
+          },
+          getSnapshot: () => null,
+        },
+      },
+    },
+    {
+      name: "getHosts 返回的不是数组",
+      options: { store: { getHosts: () => ({}), getSnapshot: () => null } },
+    },
+  ];
+  for (const item of cases) {
+    const desktop = createDesktop("srv_release_unknown", item.options);
+    await releaseHostProxyIfHostGone("srv_release_unknown", desktop.runtime);
+    assert.deepEqual(desktop.calls.release, [], item.name);
+  }
+});
+
+test("释放失败时不抛错", async () => {
+  const serverId = "srv_release_fails";
+  const desktop = createDesktop(serverId, {
+    host: null,
+    browser: {
+      releaseHostProxy: async () => {
+        throw new Error("IPC 断开");
+      },
+    },
+  });
+
+  // 清理路径上的调用是 void 的；这里 reject 的话测试会因为未处理的拒绝而失败。
+  await releaseHostProxyIfHostGone(serverId, desktop.runtime);
+  assert.deepEqual(desktop.calls.release, [serverId]);
 });

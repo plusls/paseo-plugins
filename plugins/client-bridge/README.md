@@ -172,17 +172,27 @@ link service 的 socket 目录要求是当前用户拥有的 0700 真实目录�
 
 ### host 代理的自动启动
 
-host 代理是 Paseo 桌面端为远程 host 维护的本机 SOCKS5：Electron main process 监听 `127.0.0.1` 的随机端口，把进来的连接经 relay、directTcp 或 remoteSsh 连接送到 daemon 宿主机，再从那里访问目标地址。它在 Paseo 退出或 host 从 host 列表移除时释放，关掉内置浏览器 tab 不会释放。
+host 代理是 Paseo 桌面端为远程 host 维护的本机 SOCKS5：Electron main process 监听 `127.0.0.1` 的随机端口，把进来的连接经 relay、directTcp 或 remoteSsh 连接送到 daemon 宿主机，再从那里访问目标地址。它在 Paseo 退出时由桌面端统一释放，host 从 host 列表移除时也会释放：打开过内置浏览器的 host 由 Paseo 释放，其余由插件释放（见下文）。关掉内置浏览器 tab 不会释放。
 
 启动它需要的连接参数（Paseo 里叫 `DesktopBrowserProxyTarget`）只存在于桌面端 renderer 的 host runtime store 里，插件 API 拿不到，所以插件直接从 renderer 的内部状态里读。插件 client 每轮轮询（间隔见 `plugins/client-bridge/client/controller.ts` 的 `POLL_MS`）调用 `plugins/client-bridge/client/host-proxy.ts` 的 `maintainHostProxy`：
 
 - 读取 `globalThis.__paseoHostRuntimeStore` 上的 store，取这个 host 保存的连接和当前活跃连接。判定规则按 Paseo 自己的 `classifyHostBrowserRouting` 移植：本机 host（directSocket、directPipe 或 endpoint 是 loopback 的 directTcp）不需要代理；多跳路由的 host 不支持；host 不在线时等下一轮；其余情况用活跃连接拼出 target。Paseo 还要求 daemon 声明 `features.networkTunnel`（0.18.0 起才有），本插件本身就要求 Paseo 0.18.0 以上，这一条不单独检查
-- 代理已有端口且状态不是 `error` 时只返回现状；否则调用 `window.paseoDesktop.browser.ensureHostProxy({ serverId, target })`
-- host 从非 online 回到 online 的那一轮带 `forceReconnect: true`，替换可能已经半开的 tunnel
+- 判定为远程 host 时，下面几种情况调用 `paseoDesktop.browser.ensureHostProxy({ serverId, target })`，其余时候只查询状态并返回已有的端口：
+  - 活跃连接的 target 变了，也就是用户在 Paseo 里换了连接。切换连接时 Paseo 会短暂经过 `connecting`，5 秒一次的轮询可能完全看不到这一段，所以 target 的变化单独和上一轮记下的 target 比较。主进程发现 target 不同，会关闭旧 tunnel 并按新 target 重连
+  - host 从非 online 回到 online，且 tunnel 的状态不是 `ready`。这一轮带 `forceReconnect: true` 立即重建。tunnel 已是 `ready` 时不动它：打开过内置浏览器的 host 在上线那一刻已经被 Paseo 自己的恢复逻辑强制重连过，轮询晚到的这一轮再来一次，会把刚恢复的 tunnel 和上面的流再断一次；真正的半开 tunnel 由 Paseo 的 mux 心跳在超时后关闭并转为 `reconnecting`，下次 SOCKS5 使用时按需重连
+  - 代理还没启动，或状态是 `error`
 
-`ensureHostProxy` 以 serverId 为键，Paseo 自己的浏览器 tab 和本插件走的是同一个入口，谁先调用都只有一个 SOCKS5 listener。代理已存在时本插件只查询状态，不会重复启动，也不会重建已有的 tunnel。
+轮询看不到 host 被移除的那一刻：Paseo 移除 host 时会卸载这个 host 的会话，随即停掉插件 client，轮询也跟着结束。释放因此放在插件退出时：`plugins/client-bridge/index.client.tsx` 的清理函数调用 `releaseHostProxyIfHostGone`，发现 host 已经不在桌面端 host 列表里，就调用 `paseoDesktop.browser.releaseHostProxy` 释放主进程里的条目。Paseo 自己只释放经它的浏览器入口启动的 host，插件直接调 preload 创建的条目不在其中。
 
-`globalThis.__paseoHostRuntimeStore` 和 `paseoDesktop.browser.ensureHostProxy` 都是 Paseo 的内部结构，不属于插件 API。Paseo 改动它们时自动启动会失效：`maintainHostProxy` 返回 `unsupported` 或 `waiting`，面板显示原因并保留手动入口，即在该 host 的 workspace 里打开一次内置浏览器。
+host 还在列表里时，清理函数不释放。插件 reload、停用或卸载都会走到这里，而打开过内置浏览器的 host 的代理可能正被 Paseo 自己的浏览器使用；留着它，reload 后的新实例也能直接复用，不用重建 tunnel。代价是：只由插件启动的代理，如果之后插件被卸载而 host 一直留着，要等 Paseo 退出才释放。
+
+`ensureHostProxy` 以 serverId 为键，Paseo 自己的浏览器 tab 和本插件走的是同一个入口，谁先调用都只有一个 SOCKS5 listener。代理已存在且 target 没变时本插件只查询状态，不会重复启动，也不会重建已有的 tunnel。
+
+检查和 helper 的轮询相互独立。`ensureHostProxy` 要等主进程把 tunnel 建好才返回，申请 ticket 和连接远端各有超时，所以 client 插件不等它，helper 的健康检查和订阅不会被拖慢；同一时间只跑一个检查，上一轮没结束时跳过本轮，插件停止后才返回的结果直接丢弃。
+
+自动检查最近一轮判定为 `not-needed`（host 切到了本机连接）时，client 插件转发 tunnel 不再把残留的旧 SOCKS5 端口交给 helper，helper 直接连 daemon 的 loopback。
+
+`globalThis.__paseoHostRuntimeStore` 和 `paseoDesktop.browser` 上的 `ensureHostProxy`、`releaseHostProxy`、`getHostProxyStatus` 都是 Paseo 的内部结构，不属于插件 API。Paseo 改动它们时自动启动会失效：`maintainHostProxy` 返回 `unsupported` 或 `waiting`，面板显示原因并保留手动入口，即在该 host 的 workspace 里打开一次内置浏览器。
 
 ## 安全边界
 
@@ -206,7 +216,7 @@ host 代理由插件自动启动，读取的是同一 renderer 里的内部状�
 本机 helper：
 
 - helper 是否就绪、端口、PID、版本、启动时间、`helperId`
-- 该 host 的本地 host 代理状态和 SOCKS5 端口，以及自动检查的结论；自动启动不可用时显示原因，并提供“手动初始化：打开一次内置浏览器”作为入口
+- 该 host 的本地 host 代理状态和 SOCKS5 端口，以及每轮自动检查的结论；代理不可用（没有端口或状态是 `error`）且不是本机直连时，提供“手动初始化：打开一次内置浏览器”作为入口
 - 需要时显示当前平台的 helper 启动命令
 
 daemon 端：

@@ -190,6 +190,7 @@ test("tunnel 请求失败时释放订阅并上报", { timeout: 15000 }, async (t
   const fake = createFakeClient();
   const { env, settings } = createEnv({
     hostProxy: { socksPort: null, status: "reconnecting", error: "owner 校验失败" },
+    maintainHostProxy: async () => ({ state: "ready", socksPort: 41234 }),
     tunnel: () => {
       throw new Error("connection refused");
     },
@@ -249,6 +250,7 @@ test("host 代理可用时每次 tunnel 都带上本地 SOCKS5 端口", { timeou
   const bodies = [];
   const fake = createFakeClient();
   const { env, settings } = createEnv({
+    maintainHostProxy: async () => ({ state: "ready", socksPort: 41234 }),
     tunnel: (init) => {
       bodies.push(JSON.parse(init.body));
       return jsonResponse({ ok: true });
@@ -266,11 +268,34 @@ test("host 代理可用时每次 tunnel 都带上本地 SOCKS5 端口", { timeou
   assert.equal(bodies[0].socksPort, null);
   assert.equal(bodies[0].port, 5555);
 
-  // host 代理可能在插件运行期间才初始化；每次 tunnel 都要重新读端口。
+  // 自动检查拉起代理后，每次 tunnel 都要重新读端口。
   settings.hostProxy = { socksPort: 41234, status: "ready", error: null };
   record.onEvent(tunnelEvent("request-proxy"));
   await waitFor(() => bodies.length === 2, { message: "helper 没有收到代理请求" });
   assert.equal(bodies[1].socksPort, 41234);
+});
+
+test("自动检查判定本机直连后，tunnel 不再带上残留的 SOCKS5 端口", { timeout: 15000 }, async (t) => {
+  const bodies = [];
+  const fake = createFakeClient();
+  const { env } = createEnv({
+    // host 已经切回本机连接：主进程里旧的代理条目还留着端口，但默认的自动检查结论是 not-needed。
+    hostProxy: { socksPort: 41234, status: "reconnecting", error: null },
+    tunnel: (init) => {
+      bodies.push(JSON.parse(init.body));
+      return jsonResponse({ ok: true });
+    },
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(
+    () => getBridgeState().subscribed && fake.subscribes.length === 1 && getBridgeState().hostProxy,
+    { message: "没有建立订阅或没有完成 host 代理检查" },
+  );
+
+  fake.subscribes[0].onEvent(tunnelEvent("request-local"));
+  await waitFor(() => bodies.length === 1, { message: "helper 没有收到请求" });
+  assert.equal(bodies[0].socksPort, null, "本机直连的 host 应该让 helper 直接连 loopback");
 });
 
 test("host 代理状态为 error 时仍尝试并上报代理错误", { timeout: 15000 }, async (t) => {
@@ -278,6 +303,7 @@ test("host 代理状态为 error 时仍尝试并上报代理错误", { timeout: 
   const fake = createFakeClient();
   const { env } = createEnv({
     hostProxy: { socksPort: 41234, status: "error", error: "SOCKS5 连接被拒绝" },
+    maintainHostProxy: async () => ({ state: "error", message: "SOCKS5 连接被拒绝" }),
     tunnel: (init) => {
       bodies.push(JSON.parse(init.body));
       return jsonResponse({ error: "无法通过客户端 host 代理连接 daemon：socket closed" }, 502);
@@ -342,25 +368,6 @@ test("helper 未运行时也会检查 host 代理，结论进入状态", { timeo
   assert.equal(fake.subscribes.length, 0);
 });
 
-test("host 代理检查抛错时记为 error，不影响 helper 就绪和订阅", { timeout: 15000 }, async (t) => {
-  const fake = createFakeClient();
-  const { env } = createEnv({
-    maintainHostProxy: async () => {
-      throw new Error("读取失败");
-    },
-  });
-  const stop = startClientBridge(fake.context, env);
-  t.after(stop);
-
-  await waitFor(
-    () => getBridgeState().subscribed && getBridgeState().hostProxy !== null,
-    { message: "没有记录 host 代理检查结论" },
-  );
-  assert.equal(getBridgeState().phase, "ready");
-  assert.deepEqual(getBridgeState().hostProxy, { state: "error", message: "读取失败" });
-  assert.equal(fake.subscribes.length, 1);
-});
-
 test("后续每一轮轮询都会重新检查 host 代理", { timeout: 15000 }, async (t) => {
   const fake = createFakeClient();
   const { env, settings, maintainCalls } = createEnv({
@@ -387,6 +394,56 @@ test("后续每一轮轮询都会重新检查 host 代理", { timeout: 15000 }, 
     { message: "下一轮没有重新检查 host 代理" },
   );
   assert.deepEqual(getBridgeState().hostProxy, { state: "ready", socksPort: 41234 });
+});
+
+test("host 代理检查很慢时不拖住 helper 的健康检查和订阅", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  let finishCheck;
+  const { env, maintainCalls } = createEnv({
+    // ensureHostProxy 要等桌面端把 tunnel 建好才返回，期间 ticket 申请和连接各有超时。
+    maintainHostProxy: () =>
+      new Promise((resolve) => {
+        finishCheck = resolve;
+      }),
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+
+  await waitFor(() => getBridgeState().subscribed && fake.subscribes.length === 1, {
+    message: "helper 检查被 host 代理检查拖住了",
+  });
+  assert.equal(maintainCalls.length, 1);
+  assert.equal(getBridgeState().hostProxy, null, "检查还没结束时不提前下结论");
+
+  finishCheck({ state: "ready", socksPort: 41234 });
+  await waitFor(() => getBridgeState().hostProxy !== null, {
+    message: "检查完成后没有记录结论",
+  });
+  assert.deepEqual(getBridgeState().hostProxy, { state: "ready", socksPort: 41234 });
+});
+
+test("插件停止后才返回的 host 代理检查结果不写入状态", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  let finishCheck;
+  const { env } = createEnv({
+    ready: null,
+    maintainHostProxy: () =>
+      new Promise((resolve) => {
+        finishCheck = resolve;
+      }),
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(() => getBridgeState().phase === "waiting-helper" && fake.subscribes.length === 0, {
+    message: "第一轮没有完成",
+  });
+  await waitFor(() => finishCheck !== undefined, { message: "没有开始 host 代理检查" });
+  const before = getBridgeState();
+
+  stop();
+  finishCheck({ state: "ready", socksPort: 41234 });
+  await delay(50);
+  assert.equal(getBridgeState(), before, "停止后的迟到结果不应改动共享状态");
 });
 
 test("非桌面客户端不检查 host 代理并说明原因", { timeout: 15000 }, async (t) => {

@@ -35,7 +35,7 @@ export interface ClientBridgeEnvironment {
   subscribeActivity(onActivity: () => void): () => void;
   /**
    * 检查桌面端的 host 代理（桌面端为远程 host 维护的本机 SOCKS5），未启动且 host 在线时拉起。
-   * 每轮轮询调用一次，见 client/host-proxy.ts；helper 是否就绪都要调用。
+   * 每轮轮询调用一次，见 client/host-proxy.ts；helper 是否就绪都要调用。实现不抛错，失败记成 error 结论。
    */
   maintainHostProxy(): Promise<HostProxyAutoOutcome>;
   fetch: typeof globalThis.fetch;
@@ -236,6 +236,9 @@ export function startClientBridge(
       // host 代理只对远程 host 存在；同机部署没有它。status 为 error 时仍带上 socksPort
       // 尝试，重连中的代理可能已经可用。
       hostProxy = await env.readHostProxy().catch(() => null);
+      // host 切回本机直连后，主进程里旧的代理条目还在；自动检查最近一轮判定不需要代理时，
+      // 不能再让 helper 绕经那个按旧连接建的代理，直接走 loopback。
+      if (state.hostProxy?.state === "not-needed") hostProxy = null;
       const response = await env.fetch(`http://127.0.0.1:${ready.port}/tunnel`, {
         method: "POST",
         headers: {
@@ -360,16 +363,16 @@ export function startClientBridge(
 
   /**
    * host 代理的检查和 helper 无关：插件加载后第一轮轮询就要保证远程 host 的 SOCKS5 已经起来。
-   * 这里兜住注入实现抛出的意外错误，避免它被 tick 的 catch 当成 helper 不可用。
+   * 它独立于 reconcile 的主流程：ensureHostProxy 要等桌面端把 tunnel 建好才返回（申请 ticket 和连接远端
+   * 各有超时），串行等待会把 helper 的健康检查和订阅一起拖慢。同一时间只跑一个，上一轮没跑完就跳过本轮。
    */
+  let hostProxyCheckRunning = false;
   async function refreshHostProxy(): Promise<void> {
-    let hostProxy: HostProxyAutoOutcome;
-    try {
-      hostProxy = await env.maintainHostProxy();
-    } catch (error) {
-      hostProxy = { state: "error", message: errorMessage(error) };
-    }
-    update({ hostProxy });
+    hostProxyCheckRunning = true;
+    const hostProxy = await env.maintainHostProxy();
+    hostProxyCheckRunning = false;
+    // 检查可能比 stop 活得久；停掉之后不能再写共享状态，否则会覆盖下一个实例的结论。
+    if (!stopped) update({ hostProxy });
   }
 
   async function reconcile(): Promise<void> {
@@ -387,7 +390,7 @@ export function startClientBridge(
       return;
     }
 
-    await refreshHostProxy();
+    if (!hostProxyCheckRunning) void refreshHostProxy();
 
     const ready = await env.readReady();
     if (!ready) {

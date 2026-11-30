@@ -52,18 +52,26 @@ export interface HostProxyClassifyInput {
   connectionStatus: string;
 }
 
-interface HostProxyBridge {
+// 桌面端内部对象的形状。读到的对象都是 unknown，在这里校验一次，之后按这些接口使用。
+export interface HostProxyBridge {
   getHostProxyStatus(serverId: string): Promise<unknown>;
   ensureHostProxy(input: {
     serverId: string;
     target: HostProxyTarget;
     forceReconnect?: boolean;
   }): Promise<unknown>;
+  releaseHostProxy(serverId: string): Promise<unknown>;
 }
 
-interface HostRuntimeStore {
+export interface HostRuntimeStore {
   getHosts(): unknown;
   getSnapshot(serverId: string): unknown;
+}
+
+/** 读取桌面端内部状态的入口。生产代码在边界读 globalThis，测试注入替身，不去改写全局对象。 */
+export interface HostProxyRuntime {
+  readBridge(): HostProxyBridge | null;
+  readStore(): HostRuntimeStore | null;
 }
 
 const LOOPBACK_V4_PATTERN = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
@@ -230,30 +238,36 @@ export function classifyHostProxyRouting(input: HostProxyClassifyInput): HostPro
   return { kind: "remote", target };
 }
 
-function readBrowserProxyBridge(): HostProxyBridge | null {
-  const desktop: unknown = (globalThis as { paseoDesktop?: unknown }).paseoDesktop;
+/** 校验 preload 桥 paseoDesktop 的形状；缺任何一个 host 代理方法都当作不可用。 */
+export function readHostProxyBridge(desktop: unknown): HostProxyBridge | null {
   if (!isRecord(desktop)) return null;
   const browser = desktop.browser;
   if (!isRecord(browser)) return null;
-  const { getHostProxyStatus, ensureHostProxy } = browser;
-  if (typeof getHostProxyStatus !== "function" || typeof ensureHostProxy !== "function") return null;
-  return {
-    getHostProxyStatus: (serverId) => getHostProxyStatus.call(browser, serverId) as Promise<unknown>,
-    ensureHostProxy: (input) => ensureHostProxy.call(browser, input) as Promise<unknown>,
-  };
-}
-
-function readHostRuntimeStore(): HostRuntimeStore | null {
-  const store: unknown = (globalThis as { __paseoHostRuntimeStore?: unknown })
-    .__paseoHostRuntimeStore;
+  const { getHostProxyStatus, ensureHostProxy, releaseHostProxy } = browser;
   if (
-    !isRecord(store) ||
-    typeof store.getHosts !== "function" ||
-    typeof store.getSnapshot !== "function"
+    typeof getHostProxyStatus !== "function" ||
+    typeof ensureHostProxy !== "function" ||
+    typeof releaseHostProxy !== "function"
   ) {
     return null;
   }
-  return store as unknown as HostRuntimeStore;
+  return {
+    getHostProxyStatus: (serverId) => getHostProxyStatus.call(browser, serverId) as Promise<unknown>,
+    ensureHostProxy: (input) => ensureHostProxy.call(browser, input) as Promise<unknown>,
+    releaseHostProxy: (serverId) => releaseHostProxy.call(browser, serverId) as Promise<unknown>,
+  };
+}
+
+/** 校验 host runtime store 的形状。 */
+export function readHostRuntimeStore(candidate: unknown): HostRuntimeStore | null {
+  if (
+    !isRecord(candidate) ||
+    typeof candidate.getHosts !== "function" ||
+    typeof candidate.getSnapshot !== "function"
+  ) {
+    return null;
+  }
+  return candidate as unknown as HostRuntimeStore;
 }
 
 function readSocksPort(snapshot: unknown): number | null {
@@ -264,17 +278,36 @@ function readSocksPort(snapshot: unknown): number | null {
     : null;
 }
 
-// 上一轮看到的连接状态，用来在 host 从非 online 回到 online 时触发 forceReconnect。
-const lastConnectionStatusByServerId = new Map<string, string>();
+/** maintainHostProxy 不传 runtime 时用的入口：读桌面端主世界 globalThis 上的 preload 桥和 host runtime store。 */
+const desktopRuntime: HostProxyRuntime = {
+  readBridge: () =>
+    readHostProxyBridge((globalThis as { paseoDesktop?: unknown }).paseoDesktop),
+  readStore: () =>
+    readHostRuntimeStore(
+      (globalThis as { __paseoHostRuntimeStore?: unknown }).__paseoHostRuntimeStore,
+    ),
+};
+
+/** 上一轮对这个 host 的观察。targetKey 是最近一次远程判定拼出的 target 的序列化，还没见过远程 target 时为 null。 */
+interface HostProxyObservation {
+  connectionStatus: string;
+  targetKey: string | null;
+}
+
+// previous 为 undefined 表示这个插件实例还没见过这个 host。
+const observationsByServerId = new Map<string, HostProxyObservation>();
 
 /**
- * 每轮轮询调用一次：host 在线且是远程 host 时，保证桌面端已经为它启动 host 代理；从不抛错。
- * 代理已就绪时只读一次状态，不会重复启动。
+ * 每轮轮询调用一次：host 在线且是远程 host 时，保证桌面端已经为它启动 host 代理，并跟上连接和 target 的变化；从不抛错。
+ * 代理已就绪且 target 没变时只读一次状态，不会重复启动。
  */
-export async function maintainHostProxy(serverId: string): Promise<HostProxyAutoOutcome> {
-  const bridge = readBrowserProxyBridge();
+export async function maintainHostProxy(
+  serverId: string,
+  runtime: HostProxyRuntime = desktopRuntime,
+): Promise<HostProxyAutoOutcome> {
+  const bridge = runtime.readBridge();
   if (!bridge) return { state: "unsupported", message: "当前桌面端不提供 host 代理接口" };
-  const store = readHostRuntimeStore();
+  const store = runtime.readStore();
   if (!store) return { state: "unsupported", message: STORE_MISSING };
 
   let hosts: unknown;
@@ -290,7 +323,8 @@ export async function maintainHostProxy(serverId: string): Promise<HostProxyAuto
     (candidate): candidate is JsonRecord =>
       isRecord(candidate) && candidate.serverId === serverId,
   );
-  // host 刚添加、列表还没同步时不是错误，下一轮再看。
+  // host 刚添加、列表还没同步时不是错误，下一轮再看。host 被移除时 Paseo 随即停掉这个插件实例，
+  // 轮询看不到那一步，释放由退出清理里的 releaseHostProxyIfHostGone 负责。
   if (!host) return { state: "waiting", message: "桌面端还没有这个 host，稍后重试" };
   if (!Array.isArray(host.connections)) return { state: "unsupported", message: STORE_SHAPE_MISMATCH };
   const snapshot = isRecord(rawSnapshot) ? rawSnapshot : null;
@@ -312,11 +346,22 @@ export async function maintainHostProxy(serverId: string): Promise<HostProxyAuto
     connectionStatus,
   });
 
-  // 和 Paseo renderer 的 browser proxy bridge 一样记下每轮看到的连接状态：
-  // host 从非 online 回到 online 的那一轮带 forceReconnect，替换可能已经半开的 tunnel。
-  const previousStatus = lastConnectionStatusByServerId.get(serverId);
-  lastConnectionStatusByServerId.set(serverId, connectionStatus);
-  const recovered = previousStatus !== undefined && previousStatus !== "online";
+  // target 的字段顺序由 extractHostProxyTarget 固定，序列化后可以直接比较。
+  const targetKey = routing.kind === "remote" ? JSON.stringify(routing.target) : null;
+  const previous = observationsByServerId.get(serverId);
+  // 不是远程 host 的轮次沿用它之前记下的 target：host 离线再上线、或在本机和远程之间切换后又回到同一个远程连接时，
+  // 不算 target 变化。
+  observationsByServerId.set(serverId, {
+    connectionStatus,
+    targetKey: targetKey ?? previous?.targetKey ?? null,
+  });
+  const recovered = previous !== undefined && previous.connectionStatus !== "online";
+  // 轮询会漏掉两次观察之间短暂的 connecting，所以 target 的变化单独按上一次的远程 target 比较，不依赖观察到状态翻转。
+  const targetChanged =
+    targetKey !== null &&
+    previous !== undefined &&
+    previous.targetKey !== null &&
+    previous.targetKey !== targetKey;
 
   switch (routing.kind) {
     case "local":
@@ -332,10 +377,23 @@ export async function maintainHostProxy(serverId: string): Promise<HostProxyAuto
   try {
     const current = await bridge.getHostProxyStatus(serverId);
     const currentPort = readSocksPort(current);
-    // 端口已在且状态不是 error 时，listener 和重连都归桌面端管，这里不再重复 ensure；
-    // 例外是 host 刚恢复上线，需要主动替换可能半开的 tunnel。createNetworkTunnelTicket
-    // 在旧 daemon 上会失败，ensure 会以 error 状态返回，同样落到下面的重试路径。
-    if (currentPort !== null && isRecord(current) && current.status !== "error" && !recovered) {
+    const currentStatus =
+      isRecord(current) && typeof current.status === "string" ? current.status : null;
+    // 端口已在且状态不是 error 时，listener 和按需重连都归桌面端管（reconnecting 时主进程会在下次
+    // SOCKS5 使用时按条目当前的 target 重连），此时只有下面两种情况才需要主动 ensure：
+    // - target 变了：把新连接交给主进程。条目里还是旧 target 时，之后的按需重连也只会用旧线路；
+    //   主进程发现 target 不同会关闭旧 tunnel 并按新 target 重连
+    // - host 刚恢复上线且 tunnel 不在 ready：此时没有存活的 tunnel，ensure 会立刻重建。
+    //   ready 时不动它：打开过内置浏览器的 host 已由 Paseo 自己的恢复逻辑强制重连过（见 plugins/client-bridge/README.md），
+    //   再强制一次会把刚恢复的 tunnel 和上面的流再断一次。真正的半开 tunnel 由 mux 心跳超时后关闭并转为
+    //   reconnecting，下次使用时按需重连
+    const needsRecoveryReconnect = recovered && currentStatus !== "ready";
+    if (
+      currentPort !== null &&
+      currentStatus !== "error" &&
+      !targetChanged &&
+      !needsRecoveryReconnect
+    ) {
       return { state: "ready", socksPort: currentPort };
     }
     const next = await bridge.ensureHostProxy({
@@ -354,5 +412,37 @@ export async function maintainHostProxy(serverId: string): Promise<HostProxyAuto
     return { state: "error", message: reason };
   } catch (error) {
     return { state: "error", message: errorMessage(error) };
+  }
+}
+
+/**
+ * client 插件被 dispose 时调用一次，从不抛错。host 已经从桌面端 host 列表里移除时，释放它的 host 代理。
+ *
+ * 释放放在这里而不是 maintainHostProxy 里：Paseo 移除 host 时会卸载这个 host 的会话，同时停掉插件 client，
+ * 轮询随之中止，等不到“下一轮发现 host 不见了”。
+ * host 还在列表里时不释放：此时只会是插件 reload、停用或卸载，而打开过内置浏览器的 host 的代理
+ * 可能正被 Paseo 自己的浏览器使用；留着它，下一个插件实例也能直接复用，不用重建 tunnel。
+ * Paseo 自己只释放经它的浏览器入口启动的 host，所以只由插件启动的代理会一直留到 Paseo 退出。
+ */
+export async function releaseHostProxyIfHostGone(
+  serverId: string,
+  runtime: HostProxyRuntime = desktopRuntime,
+): Promise<void> {
+  const bridge = runtime.readBridge();
+  const store = runtime.readStore();
+  if (!bridge || !store) return;
+  let hosts: unknown;
+  try {
+    hosts = store.getHosts();
+  } catch {
+    // 读不到 host 列表就判断不了 host 是否还在，按“还在”处理。
+    return;
+  }
+  if (!Array.isArray(hosts)) return;
+  if (hosts.some((host) => isRecord(host) && host.serverId === serverId)) return;
+  try {
+    await bridge.releaseHostProxy(serverId);
+  } catch {
+    // 清理路径没有可以上报的地方；释放失败时 listener 留到 Paseo 退出。
   }
 }

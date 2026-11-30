@@ -24,18 +24,22 @@ function startCommand(platform: string | null): string {
   return `curl -fsSL ${START_HELPER_BASE}/start-helper.sh | sh`;
 }
 
-function hostProxyOutcomeText(outcome: HostProxyAutoOutcome): string {
+/** 自动检查结论的文案和强调程度：只有插件自己没法把代理拉起来时才用警告色。 */
+function hostProxyOutcomeNotice(outcome: HostProxyAutoOutcome): {
+  text: string;
+  tone: "danger" | "warning" | "muted";
+} {
   switch (outcome.state) {
     case "ready":
-      return `插件已自动启动 host 代理，SOCKS5 127.0.0.1:${outcome.socksPort}`;
+      return { text: "自动检查：host 代理已就绪。", tone: "muted" };
     case "not-needed":
-      return "daemon 在本机直连，不需要 host 代理。";
+      return { text: "自动检查：daemon 在本机直连，不需要 host 代理。", tone: "muted" };
     case "waiting":
-      return outcome.message;
+      return { text: outcome.message, tone: "muted" };
     case "unsupported":
-      return `插件无法自动启动 host 代理：${outcome.message}`;
+      return { text: `插件无法自动启动 host 代理：${outcome.message}`, tone: "warning" };
     case "error":
-      return `自动启动 host 代理失败：${outcome.message}`;
+      return { text: `自动启动 host 代理失败：${outcome.message}`, tone: "danger" };
   }
 }
 
@@ -177,11 +181,18 @@ export function ClientBridgePanel({
   );
 
   const tone = helperTone(bridge);
-  // 自动检查的结论比 2 秒一次的状态查询新，端口以两者中先拿到的为准。
+  // 优先用 2 秒一次的状态查询；刚自动启动、查询还没刷新时，先用自动检查拿到的端口。
   const hostProxyAuto = bridge.hostProxy;
   const hostProxyPort =
     hostProxyQuery.data?.socksPort ??
     (hostProxyAuto?.state === "ready" ? hostProxyAuto.socksPort : null);
+  const hostProxyStatus = hostProxyQuery.data?.status ?? null;
+  // 有端口且不在 error 就算可用：reconnecting 时主进程会在下次 SOCKS5 使用时按需重连，Paseo 自己也把它当作已准备好的分区。
+  const hostProxyUsable = hostProxyPort !== null && hostProxyStatus !== "error";
+  // 手动入口只在代理还不可用、且不是“本机直连不需要代理”时出现；有端口但在重连失败时不隐藏。
+  const showManualHostProxyInit = !hostProxyUsable && hostProxyAuto?.state !== "not-needed";
+  // 结论独立于端口显示：代理有端口时也要能看到自动检查的结果和失败原因。
+  const hostProxyNotice = hostProxyAuto ? hostProxyOutcomeNotice(hostProxyAuto) : null;
   const headlineStyle =
     tone === "ready" ? styles.success : tone === "unsupported" ? styles.muted : styles.warning;
   const snapshot = snapshotQuery.data ?? null;
@@ -247,9 +258,9 @@ export function ClientBridgePanel({
             <Text style={styles.text} selectable>
               {hostProxyPort ? `SOCKS5 127.0.0.1:${hostProxyPort}` : "未启动"}
             </Text>
-            {hostProxyQuery.data?.status ? (
+            {hostProxyStatus ? (
               <Text style={styles.muted} selectable>
-                状态：{hostProxyQuery.data.status}
+                状态：{hostProxyStatus}
               </Text>
             ) : null}
             {hostProxyQuery.data?.error ? (
@@ -259,36 +270,29 @@ export function ClientBridgePanel({
             ) : null}
             <Text style={styles.muted}>
               远程 daemon 的 tunnel 经这个本地 SOCKS5 回连 daemon
-              的 loopback；同机部署不需要。插件加载后每轮自动检查和启动。
+              的 loopback；同机部署不需要。插件加载后每轮自动检查，代理没起来时会自动启动，活跃连接换了会换用新连接。
             </Text>
-            {hostProxyPort ? null : (
-              <>
-                {hostProxyAuto ? (
-                  <Text
-                    style={hostProxyAuto.state === "error" ? styles.danger : styles.muted}
-                    selectable
-                  >
-                    {hostProxyOutcomeText(hostProxyAuto)}
-                  </Text>
-                ) : null}
-                {navigation?.openBrowser ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="打开内置浏览器并初始化 host 代理"
-                    style={styles.button}
-                    onPress={() =>
-                      navigation.openBrowser?.({
-                        url: "https://paseo.sh/",
-                        workspaceId,
-                        serverId: host.id,
-                      })
-                    }
-                  >
-                    <Text style={styles.text}>手动初始化：打开一次内置浏览器</Text>
-                  </Pressable>
-                ) : null}
-              </>
-            )}
+            {hostProxyNotice ? (
+              <Text style={styles[hostProxyNotice.tone]} selectable>
+                {hostProxyNotice.text}
+              </Text>
+            ) : null}
+            {showManualHostProxyInit && navigation?.openBrowser ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="打开内置浏览器并初始化 host 代理"
+                style={styles.button}
+                onPress={() =>
+                  navigation.openBrowser?.({
+                    url: "https://paseo.sh/",
+                    workspaceId,
+                    serverId: host.id,
+                  })
+                }
+              >
+                <Text style={styles.text}>手动初始化：打开一次内置浏览器</Text>
+              </Pressable>
+            ) : null}
           </View>
         </View>
 

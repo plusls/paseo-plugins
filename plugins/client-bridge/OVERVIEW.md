@@ -7,7 +7,7 @@
 - daemon 侧提供本机 link service：其他 daemon 插件连接它，按 raw target 请求一条到客户端机器资源的通道
 - 插件 server 在 `127.0.0.1` 上常驻 TCP listener，每次转发生成一次性 ticket 和 32 字节 ack，和 helper 完成双向认证后原样转发字节
 - 桌面客户端侧的 helper 独立运行，监听 `127.0.0.1`，凭 `ready.json` 里的随机 token 鉴权，按插件给的 target 连接并转发
-- 桌面客户端插件每轮轮询检查该 host 的 host 代理，远程 host 在线而代理未启动时自动拉起
+- 桌面客户端插件每轮轮询检查该 host 的 host 代理，远程 host 在线而代理未启动时自动拉起，活跃连接换了就换成新连接的 target；host 被移除、插件随之退出时释放。
 - workspace 面板分成“本机 helper”和“daemon 端”两部分：前者显示 helper 状态、host 代理（含自动启动结论）和启动命令，后者显示 link service、活跃 client、已注册 client 和 daemon 插件发起的 tunnel 审计
 
 ## 工作方式
@@ -37,4 +37,4 @@ helper 只监听 `127.0.0.1`，校验 Bearer token、`Host` 和 `Origin`，只�
 - daemon 与桌面客户端必须能互通；helper 经桌面端为该 host 维护的本地 SOCKS5 回连 daemon，这个代理由插件自动启动，自动启动失败时需要手动打开一次内置浏览器
 - 同一 daemon 可以注册多个 helper；不带 clientId 的请求交给按最后交互选出的活跃 client，没有交互记录时交给最后订阅的 client，带 clientId 的请求只交给对应 helper
 - 本插件只提供通道原语，不包含具体适配。ssh-agent 适配见 ssh-agent-bridge；Playwright 和 VS Code 适配不在本轮范围内
-- 依赖 Paseo 桌面客户端的私有桥命令 `desktop_daemon_status`、`read_file_base64`、`browser.getHostProxyStatus`、`browser.ensureHostProxy`，以及 renderer 里挂在 `globalThis.__paseoHostRuntimeStore` 上的 host runtime store；Paseo 升级后需要复核，host 代理自动启动失效时退回手动入口
+- 依赖 Paseo 桌面客户端的私有桥命令 `desktop_daemon_status`、`read_file_base64`、`browser.getHostProxyStatus`、`browser.ensureHostProxy`、`browser.releaseHostProxy`，以及 renderer 里挂在 `globalThis.__paseoHostRuntimeStore` 上的 host runtime store；Paseo 升级后需要复核，host 代理自动启动失效时退回手动入口
