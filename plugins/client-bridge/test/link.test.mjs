@@ -372,6 +372,60 @@ test("订阅断开时拒绝该 client 的 pending 连接", { timeout: 15000 }, a
   assert.equal(current.clients.length, 0);
 });
 
+test("同一 helper 的多个窗口同时订阅时，当前订阅的窗口断开后由仍在线的窗口接替", { timeout: 15000 }, async (t) => {
+  const { handlers, link } = createHarness();
+  t.after(() => link.close());
+  // Paseo 每个窗口各加载一份插件 client，它们读同一份 ready.json，用同一个 helperId 订阅。
+  const firstWindow = subscribe(handlers, clientInput("c1"));
+  const secondWindow = subscribe(handlers, clientInput("c1"));
+  assert.equal(snapshot(handlers).activeClientId, "c1");
+  assert.equal(snapshot(handlers).clients.length, 1, "同一个 helperId 的多个窗口只算一个 client");
+  assert.equal(secondWindow.events.at(-1).clients.length, 1, "推送的状态里也只算一个 client");
+  assert.deepEqual(touch(handlers, "c1"), { accepted: true });
+
+  // tunnel 请求只交给后订阅的窗口；它断开时还没配对的请求失败，先订阅的窗口接替成当前订阅者。
+  const pending = link.connect(TARGET);
+  await lastTunnel(secondWindow.events);
+  assert.equal(firstWindow.events.filter((event) => event.type === "tunnel").length, 0);
+  const seen = firstWindow.events.length;
+  secondWindow.controller.abort();
+  await assert.rejects(pending, /客户端已断开/);
+
+  assert.equal(firstWindow.events.length, seen + 1, "接替时只广播一次状态");
+  const status = firstWindow.events.at(-1);
+  assert.equal(status.type, "status");
+  assert.equal(status.activeClientId, "c1");
+  assert.equal(status.clients.length, 1);
+  assert.ok(
+    Number.isInteger(status.clients[0].lastInteractionAt),
+    "接替的窗口沿用这个 helperId 的交互记录",
+  );
+
+  const next = link.connect(TARGET);
+  const event = await lastTunnel(firstWindow.events);
+  handlers.get("client-link.fail")({ requestId: event.requestId });
+  await assert.rejects(next, /客户端未能建立 tunnel/);
+
+  // 不是当前订阅者的窗口断开时，当前订阅者不受影响：进行中的请求不被打断，状态也不重新广播。
+  // 显式带上 clientId 的请求同样交给当前订阅的窗口。
+  const thirdWindow = subscribe(handlers, clientInput("c1"));
+  const inflight = link.connect(TARGET, { clientId: "c1" });
+  const inflightEvent = await lastTunnel(thirdWindow.events);
+  const seenByThird = thirdWindow.events.length;
+  firstWindow.controller.abort();
+  assert.equal(thirdWindow.events.length, seenByThird, "排在前面的窗口断开不应该触发广播");
+  assert.equal(snapshot(handlers).activeClientId, "c1");
+  assert.equal(snapshot(handlers).clients.length, 1);
+  assert.deepEqual(touch(handlers, "c1"), { accepted: true });
+  handlers.get("client-link.fail")({ requestId: inflightEvent.requestId });
+  await assert.rejects(inflight, /客户端未能建立 tunnel/);
+
+  thirdWindow.controller.abort();
+  assert.equal(snapshot(handlers).activeClientId, null);
+  assert.equal(snapshot(handlers).clients.length, 0);
+  assert.deepEqual(touch(handlers, "c1"), { accepted: false });
+});
+
 test("同一 client 重新订阅会取消旧连接", { timeout: 15000 }, async (t) => {
   const { handlers, link } = createHarness();
   t.after(() => link.close());

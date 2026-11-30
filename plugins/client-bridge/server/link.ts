@@ -74,7 +74,10 @@ function errorMessage(error: unknown): string {
 }
 
 export function createClientLink(server: PluginServerContext): ClientLink {
-  const subscribers = new Map<string, Subscriber>();
+  // 同一个 helperId 可能同时有多个订阅：Paseo 每开一个窗口都会加载一次插件 client，这些窗口读同一份 ready.json，
+  // 用同一个 helperId 作为 clientId 订阅。数组按订阅顺序排列，最后一个是当前订阅者：tunnel 请求交给它，状态列表里
+  // 代表这个 client 的也是它；它断开后由还在线的窗口里最后订阅的那个接替，全部断开才把这个 client 删掉。
+  const subscribers = new Map<string, Subscriber[]>();
   // 交互记录按 clientId 保留到订阅断开之后：helper 短暂重连不应该丢掉“最后交互”
   // 的先后关系；只保留最近若干个 helper，避免长期运行时无限增长。
   const lastInteractionByClient = new Map<string, number>();
@@ -98,9 +101,25 @@ export function createClientLink(server: PluginServerContext): ClientLink {
     if (oldest !== undefined) lastInteractionByClient.delete(oldest);
   }
 
+  /** 某个 clientId 的当前订阅者：最后一个订阅且还没断开的窗口。 */
+  function currentSubscriber(clientId: string): Subscriber | null {
+    const list = subscribers.get(clientId);
+    return list && list.length > 0 ? list[list.length - 1] : null;
+  }
+
+  /** 所有 client 的当前订阅者；同一个 helperId 的多个窗口只算一个 client。 */
+  function currentSubscribers(): Subscriber[] {
+    const current: Subscriber[] = [];
+    for (const list of subscribers.values()) {
+      const latest = list[list.length - 1];
+      if (latest) current.push(latest);
+    }
+    return current;
+  }
+
   function activeSubscriber(): Subscriber | null {
     let active: Subscriber | null = null;
-    for (const subscriber of subscribers.values()) {
+    for (const subscriber of currentSubscribers()) {
       if (!active) {
         active = subscriber;
         continue;
@@ -122,16 +141,19 @@ export function createClientLink(server: PluginServerContext): ClientLink {
     return {
       type: "status",
       activeClientId: activeSubscriber()?.entry.clientId ?? null,
-      clients: [...subscribers.values()].map((subscriber) => subscriber.entry),
+      clients: currentSubscribers().map((subscriber) => subscriber.entry),
     };
   }
 
   function broadcastStatus(): void {
     const event = statusEvent();
-    for (const subscriber of subscribers.values()) {
-      void subscriber.push(event).catch(() => {
-        // 订阅刚断开时 push 会失败；断开回调会负责清理。
-      });
+    // 推送范围包括不是当前订阅者的窗口，它们接替之后面板状态直接是新的。
+    for (const list of subscribers.values()) {
+      for (const subscriber of list) {
+        void subscriber.push(event).catch(() => {
+          // 订阅刚断开时 push 会失败；断开回调会负责清理。
+        });
+      }
     }
   }
 
@@ -284,9 +306,7 @@ export function createClientLink(server: PluginServerContext): ClientLink {
     options: ClientLinkConnectOptions = {},
   ): Promise<Socket> {
     if (closed) throw new Error("client-bridge 已停止");
-    const subscriber = options.clientId
-      ? subscribers.get(options.clientId)
-      : activeSubscriber();
+    const subscriber = options.clientId ? currentSubscriber(options.clientId) : activeSubscriber();
     if (!subscriber) {
       throw new Error(
         options.clientId
@@ -372,8 +392,10 @@ export function createClientLink(server: PluginServerContext): ClientLink {
 
   server.handle(clientLinkSubscription, (input, context) => {
     if (closed) throw new Error("client-bridge 已停止");
-    const previous = subscribers.get(input.clientId);
-    // 同一个 helper 重新订阅时保留最后交互时间，避免重连把活跃 client 切到别人。
+    const list = subscribers.get(input.clientId) ?? [];
+    // 新订阅成为当前订阅者；同一个 helper 重新订阅时保留最后交互时间，避免重连把活跃 client 切到别人。
+    // 这个 helperId 的窗口全部断开后记录才会删，所以接替的窗口也沿用它。
+    const previous = list[list.length - 1] ?? null;
     const lastInteractionAt =
       lastInteractionByClient.get(input.clientId) ?? previous?.entry.lastInteractionAt ?? null;
     const entry: ClientEntry = {
@@ -387,14 +409,22 @@ export function createClientLink(server: PluginServerContext): ClientLink {
       signal: context.signal,
       push: context.push,
     };
-    subscribers.set(entry.clientId, subscriber);
+    subscribers.set(entry.clientId, [...list, subscriber]);
     if (previous) rejectPendingsFor(entry.clientId, new Error("客户端重新订阅，原连接已取消"));
 
     context.signal.addEventListener(
       "abort",
       () => {
-        if (subscribers.get(entry.clientId) !== subscriber) return;
-        subscribers.delete(entry.clientId);
+        const current = subscribers.get(entry.clientId);
+        const index = current ? current.indexOf(subscriber) : -1;
+        if (!current || index < 0) return;
+        const wasCurrent = index === current.length - 1;
+        // 只移除断开的这个窗口；它排在最前时后面的窗口都还在线，最后一个接替成为当前订阅者。
+        const remaining = current.filter((item) => item !== subscriber);
+        if (remaining.length === 0) subscribers.delete(entry.clientId);
+        else subscribers.set(entry.clientId, remaining);
+        // 断开的是排在后面的窗口时，对外可见的 client 列表和 tunnel 归属都没变，不需要通知。
+        if (!wasCurrent) return;
         rejectPendingsFor(entry.clientId, new Error("客户端已断开"));
         broadcastStatus();
       },
@@ -422,10 +452,12 @@ export function createClientLink(server: PluginServerContext): ClientLink {
   });
 
   server.handle(clientLinkTouch, ({ clientId }) => {
-    const subscriber = subscribers.get(clientId);
-    if (!subscriber) return { accepted: false };
+    const list = subscribers.get(clientId);
+    if (!list || list.length === 0) return { accepted: false };
     const at = Date.now();
-    subscriber.entry.lastInteractionAt = at;
+    // 交互记录属于这台机器，不属于某个窗口：同一个 helperId 的全部窗口一起更新，当前订阅的窗口断开后，
+    // 接替的窗口带着最新的记录参与活跃 client 的比较。
+    for (const subscriber of list) subscriber.entry.lastInteractionAt = at;
     rememberInteraction(clientId, at);
     broadcastStatus();
     return { accepted: true };
@@ -433,7 +465,7 @@ export function createClientLink(server: PluginServerContext): ClientLink {
 
   server.handle(clientLinkSnapshot, () => ({
     activeClientId: activeSubscriber()?.entry.clientId ?? null,
-    clients: [...subscribers.values()].map((subscriber) => subscriber.entry),
+    clients: currentSubscribers().map((subscriber) => subscriber.entry),
     recentTunnels: recentTunnels.map((tunnel) => ({ ...tunnel })),
     servicePath,
   }));
