@@ -13,6 +13,13 @@ export function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** ms 毫秒后兑现为 false，用来断言“某件事没有发生”；定时器 unref，条件已经满足时不会拖住进程退出。 */
+export function expiresIn(ms) {
+  return new Promise((resolve) => {
+    setTimeout(() => resolve(false), ms).unref();
+  });
+}
+
 export async function waitFor(predicate, { timeout = 5000, interval = 50, message } = {}) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {

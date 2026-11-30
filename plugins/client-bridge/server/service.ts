@@ -1,5 +1,5 @@
 import { chmodSync, rmSync } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { connect as createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { clientTargetSchema } from "../shared/link";
@@ -61,7 +61,9 @@ function sendError(socket: Socket, message: string): void {
   const header = Buffer.alloc(3);
   header[0] = STATUS_ERROR;
   header.writeUInt16BE(body.length, 1);
-  socket.end(Buffer.concat([header, body]));
+  // 应答是这条连接上唯一的内容，写完就把连接彻底关掉；只 end() 的话写端关闭后连接还在，
+  // 对端不关自己那一侧时会一直占着 listener 的连接。
+  socket.end(Buffer.concat([header, body]), () => socket.destroy());
 }
 
 /** 查询响应和错误共用 3 字节头；成功时后面是 JSON `{ activeClientId }`。 */
@@ -71,7 +73,44 @@ function sendActiveClient(socket: Socket, activeClientId: string | null): void {
   const header = Buffer.alloc(3);
   header[0] = STATUS_OK;
   header.writeUInt16BE(body.length, 1);
-  socket.end(Buffer.concat([header, body]));
+  // 同上，一次性应答写完就关闭连接。
+  socket.end(Buffer.concat([header, body]), () => socket.destroy());
+}
+
+/**
+ * 清掉同一路径上残留的 socket 文件；路径上已经有服务在监听时抛错，不抢占。
+ * Paseo 允许用不同的 --id 把同一目录装两次（两个安装共用一份代码和 PASEO_HOME），后启动的实例直接
+ * 删文件再监听的话，先启动实例的 listener 就再也连不上，而它退出时还会把这个路径删掉。
+ * 同一 daemon 上用不同的 --id 把同一目录装两次时，两个实例的 link service 面对的是同一批订阅方，
+ * 留先启动的那个就够用。
+ */
+function removeStaleSocket(socketPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const probe = createConnection({ path: socketPath });
+    probe.once("connect", () => {
+      probe.destroy();
+      reject(new Error(`${socketPath} 上已经有另一个 daemon 的 link service 在监听`));
+    });
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      probe.destroy();
+      if (error.code === "ENOENT") {
+        // 路径上什么都没有，不需要清理。
+        resolve();
+        return;
+      }
+      if (error.code !== "ECONNREFUSED") {
+        reject(error);
+        return;
+      }
+      // 上次异常退出留下的 socket 文件，没有进程在监听。
+      try {
+        rmSync(socketPath, { force: true });
+        resolve();
+      } catch (removeError) {
+        reject(removeError instanceof Error ? removeError : new Error(String(removeError)));
+      }
+    });
+  });
 }
 
 /** 读取长度前缀的 JSON 请求；成功后暂停 socket，把多余字节留给后续的双向转发。 */
@@ -197,17 +236,16 @@ export function createLinkService(link: ClientLink, options: LinkServiceOptions)
   // 插件加载时不 await ready；提前消费，避免监听失败时出现 unhandled rejection。
   void ready.catch(() => {});
 
-  try {
+  const start = async (): Promise<void> => {
     if (socketDir) {
       prepareSocketDir(socketDir);
-      // 同一路径只属于当前 daemon；上次异常退出留下的 socket 文件先清掉。
-      rmSync(socketPath, { force: true });
+      // 同一路径属于先启动的实例：路径上已有服务在监听时 removeStaleSocket 抛错，残留的 socket 文件则清掉。
+      await removeStaleSocket(socketPath);
     }
-  } catch (error) {
-    rejectReady(error instanceof Error ? error : new Error(String(error)));
-  }
-
-  if (!closed && !settled) {
+    if (closed) {
+      rejectReady(new Error("client-bridge link service 已停止"));
+      return;
+    }
     const listenServer = createServer({ allowHalfOpen: true }, (socket) => {
       liveSockets.add(socket);
       socket.on("close", () => liveSockets.delete(socket));
@@ -244,7 +282,10 @@ export function createLinkService(link: ClientLink, options: LinkServiceOptions)
       resolveReady();
       console.error(`[client-bridge] link service 已启动：${socketPath}`);
     });
-  }
+  };
+  void start().catch((error) => {
+    rejectReady(error instanceof Error ? error : new Error(String(error)));
+  });
 
   return {
     socketPath,

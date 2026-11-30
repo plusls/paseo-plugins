@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, statSync, symlinkSync } from "node:fs";
 import net from "node:net";
@@ -6,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { createClientLink } from "./.build/server/link.js";
 import { createLinkService } from "./.build/server/service.js";
-import { delay, makeTempHome, removeDir, waitFor } from "./util.mjs";
+import { delay, expiresIn, makeTempHome, removeDir, waitFor } from "./util.mjs";
 
 const TARGET = { kind: "unix", path: "/tmp/fake-agent.sock" };
 
@@ -348,4 +349,77 @@ test("link service 关闭后删除自己的 socket", { timeout: 15000 }, async (
   assert.equal(existsSync(service.socketPath), true);
   service.close();
   assert.equal(existsSync(service.socketPath), false);
+});
+
+test("同一路径上已有实例在监听时，后启动的实例启动失败且不影响前一个", { timeout: 15000 }, async (t) => {
+  const home = await makeTempHome("cb-service-");
+  t.after(() => removeDir(home));
+  const first = await startService(t, home);
+  // 同一目录用另一个插件 ID 装了第二份时就是这种情况：两个实例共用同一个 socket 路径。
+  const second = createHarness();
+  const secondService = createLinkService(second.link, { home });
+  t.after(() => {
+    secondService.close();
+    second.link.close();
+  });
+
+  await assert.rejects(secondService.ready, /已经有另一个 daemon 的 link service 在监听/);
+  secondService.close();
+
+  // 后启动的实例退出时没有删除前一个实例的 socket，前一个实例照常应答。
+  assert.equal(existsSync(first.service.socketPath), true);
+  const { socket, reader } = await connectApi(t, first.service.socketPath);
+  writeRequest(socket, { query: "active-client" });
+  assert.equal((await readQuery(reader)).status, 1);
+});
+
+test("上一次异常退出留下的 socket 文件仍然可以被新实例清掉", { timeout: 15000 }, async (t) => {
+  if (process.platform === "win32") {
+    t.skip("Windows 使用命名管道");
+    return;
+  }
+  const home = await makeTempHome("cb-service-");
+  t.after(() => removeDir(home));
+  mkdirSync(path.join(home, "client-bridge"), { recursive: true, mode: 0o700 });
+  chmodSync(path.join(home, "client-bridge"), 0o700);
+  const socketPath = path.join(home, "client-bridge", "link.sock");
+  // 一个占着这个路径的子进程被 SIGKILL 后，socket 文件会留在磁盘上，就像 daemon 上次异常退出。
+  const holder = spawn(
+    process.execPath,
+    [
+      "-e",
+      'require("node:net").createServer().listen(process.argv[1]); console.log("listening");',
+      socketPath,
+    ],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  t.after(() => holder.kill("SIGKILL"));
+  await once(holder.stdout, "data");
+  await waitFor(() => existsSync(socketPath), { message: "子进程没有创建 socket 文件" });
+  holder.kill("SIGKILL");
+  await once(holder, "exit");
+  assert.equal(existsSync(socketPath), true);
+
+  const { service } = await startService(t, home);
+  assert.equal(service.socketPath, socketPath);
+  const { socket, reader } = await connectApi(t, socketPath);
+  writeRequest(socket, { query: "active-client" });
+  assert.equal((await readQuery(reader)).status, 1);
+});
+
+test("一次性应答发完后服务端关闭连接，不等调用方先关", { timeout: 15000 }, async (t) => {
+  const home = await makeTempHome("cb-service-");
+  t.after(() => removeDir(home));
+  const { service } = await startService(t, home);
+  // connectApi 的连接保持半开：收到应答后调用方不会自动关闭自己这一侧。
+  const { socket, reader } = await connectApi(t, service.socketPath);
+  socket.on("error", () => {});
+
+  writeRequest(socket, { query: "active-client" });
+  assert.equal((await readQuery(reader)).status, 1);
+
+  // 服务端如果只是半关闭，调用方再写多少都会被一个已经答完的连接悄悄收下；彻底关闭后写入会以 RST 收场。
+  const closed = new Promise((resolve) => socket.once("close", () => resolve(true)));
+  socket.write("late");
+  assert.equal(await Promise.race([closed, expiresIn(2_000)]), true, "应答发完后服务端没有关闭连接");
 });
