@@ -26,6 +26,11 @@ test("已有 SSH_AUTH_SOCK 时不覆盖", { timeout: 15000 }, async () => {
   assert.equal(await injectSshAgentEnv(request, fakeAgent()), undefined);
 });
 
+test("SSH_AUTH_SOCK 被显式置空时同样不注入", { timeout: 15000 }, async () => {
+  const request = { env: { SSH_AUTH_SOCK: "" } };
+  assert.equal(await injectSshAgentEnv(request, fakeAgent()), undefined);
+});
+
 test("listener 启动失败时不注入", { timeout: 15000 }, async () => {
   const request = { env: {} };
   assert.equal(
