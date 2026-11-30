@@ -7,7 +7,7 @@
 - daemon 侧提供本机 link service：其他 daemon 插件连接它，按 raw target 请求一条到客户端机器资源的通道
 - 插件 server 在 `127.0.0.1` 上常驻 TCP listener，每次转发生成一次性 ticket 和 32 字节 ack，和 helper 完成双向认证后原样转发字节
 - 桌面客户端侧的 helper 独立运行，监听 `127.0.0.1`，凭 `ready.json` 里的随机 token 鉴权，按插件给的 target 连接并转发
-- 桌面客户端插件每轮轮询检查该 host 的 host 代理，远程 host 在线而代理未启动时自动拉起，活跃连接换了就换成新连接的 target；host 被移除、插件随之退出时释放。
+- 桌面客户端插件每轮轮询检查该 host 的 host 代理，远程 host 在线而代理未启动时自动拉起，活跃连接换了就换成新连接的 target，每个插件实例第一次见到远程 host 时把当前 target 同步给桌面端；host 被移除、插件随之退出时释放。
 - workspace 面板分成“本机 helper”和“daemon 端”两部分：前者显示 helper 状态、host 代理（含自动启动结论）和启动命令，后者显示 link service、活跃 client、已注册 client 和 daemon 插件发起的 tunnel 审计
 
 ## 工作方式
@@ -29,7 +29,7 @@ helper 不随插件自动启动，需要用户执行一键脚本。Windows 上 `
 
 ## 安全边界
 
-helper 只监听 `127.0.0.1`，校验 Bearer token、`Host` 和 `Origin`，只连接插件给的 raw target，不执行命令，不提供关闭接口。link service 只接受本机同用户连接，socket 目录拒绝符号链接。token 不进入日志、审计事件或面板。同用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service，这是当前接受的边界；安全模型假定 Paseo 插件可信。
+helper 只监听 `127.0.0.1`，校验 Bearer token、`Host` 和 `Origin`，只连接插件给的 raw target，不执行命令，不提供关闭接口。命令行动作（`start`、`status`、`stop`、`background`）要求 helper 用 token 对随机挑战给出 HMAC 应答，`stop` 只结束给出有效应答的进程。link service 只接受本机同用户连接，socket 目录拒绝符号链接，同一路径已有实例在监听时后启动的实例不抢占。token 不进入日志、审计事件或面板。同用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service；Windows 上文件权限继承 `<PASEO_HOME>` 的 ACL，helper 不检查也不修正，自定义 `PASEO_HOME` 不能放在其他用户可读的位置。这些都是当前接受的边界；安全模型假定 Paseo 插件可信。细节见 [README](README.md) 的“安全边界”。
 
 ## 限制
 

@@ -75,11 +75,12 @@ curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/c
 
 动作语义：
 
-- `start`：默认动作。Windows 上由 helper 的 `background` 动作转入后台运行；macOS/Linux 上前台运行。已有实例的 `/health` 正常时打印 `already running` 并退出，不会启动第二个；Windows 后台启动时这条消息在 `helper-<时间>.out.log` 里。`/health` 失败时不信任记录里的 PID，把 `ready.json` 当作残留清理后继续启动。两个 `start` 同时执行时用 `ready/start.lock` 串行化，拿不到锁的进程不会写出第二份 `ready.json`。
+- `start`：默认动作。Windows 上由 helper 的 `background` 动作转入后台运行；macOS/Linux 上前台运行。已有实例对 `/health` 给出有效应答（校验方式见下面的 `stop`）时打印 `already running` 并退出，不会启动第二个；Windows 后台启动时这条消息在 `helper-<时间>.out.log` 里。没有得到有效应答时不信任记录里的 PID，把 `ready.json` 当作残留清理后继续启动。两个 `start` 同时执行时用 `ready/start.lock` 串行化，拿不到锁的进程不会写出第二份 `ready.json`。锁文件先创建、后写入 pid：读不出 pid 且刚修改过的锁说明另一个进程正处在这两步之间，后来的进程报“另一个 client-helper 正在启动”后退出；只有超过 5 秒仍然没有 pid 的锁才当作残留清理（等待时间见 `bin/client-helper.ts` 的 `LOCK_INIT_GRACE_MS`）。
 - `status`：读取 `ready.json`，打印 `running`、`stopped` 或 `not responding`，以及 pid、端口、版本、启动时间和 helper 发现的 ssh-agent 目标。不打印 token。
-- `stop`：只有通过 token 鉴权的 `/health` 确认了 PID 属于 helper，才向该 PID 发信号并等待退出，必要时强制结束。`/health` 失败时只清理 `ready.json`，不结束进程，避免 PID 被复用时错误地结束无关进程。Windows 上 `process.kill` 直接终止进程，残留的 `ready.json` 由 `stop` 清理。
+- `stop`：先用 `ready.json` 里的 token 向记录的端口发一次 `/health`，请求头里带一个随机挑战；只有应答是 200、`ok` 为 true、PID 与记录一致，并且 `proof` 等于用 token 对挑战算出的 HMAC-SHA256 时，才向记录的 PID 发信号并等待退出，必要时强制结束。Bearer token 只证明调用方有 token，证明不了端口上应答的是谁；要求应答方用 token 对挑战给出 HMAC 之后，端口被别的服务复用时它就无法冒充 helper 让 `stop` 结束进程。没有得到有效应答时只清理 `ready.json`，不结束进程，避免 PID 被复用时错误地结束无关进程。版本低于 4 的旧 helper 不会回 `proof`，对它们沿用“200 + `ok` + PID”的判断（版本号见 `bin/client-helper.ts` 的 `PROOF_VERSION`）。Windows 上 `process.kill` 直接终止进程，残留的 `ready.json` 由 `stop` 清理。
 - `restart`：先 `stop` 再 `start`。Windows 上由 helper 的 `background` 动作转入后台运行，macOS/Linux 上前台运行。
 - macOS/Linux 上 helper 在前台被 Ctrl+C、关闭终端（SIGHUP）或收到 SIGBREAK 时，会先删除自己写的 `ready.json` 再退出。Windows 后台启动时关闭 PowerShell 窗口不会停止 helper，用 `stop` 停止。
+- helper 按自己的工作目录解析相对的 `PASEO_HOME`。Windows 上 `background` 拉起后台子进程时会把解析好的绝对路径传给子进程，因为子进程的工作目录换成了 `<PASEO_HOME>/client-helper`，沿用原值会按新目录再解析一次、落到另一个 home。
 
 下载失败时，平台脚本会继续使用 `<PASEO_HOME>/client-helper/client-helper.cjs` 的本地副本，并打印警告；只有本地也没有副本时才报错退出。
 
@@ -124,7 +125,7 @@ helper 的文件都在 Paseo home 下：
     id                    # 0600，稳定 helperId，首次启动生成
     ready/
       ready.json          # 0600，含 version/port/pid/token/helperId/startedAt 和 sshAgentTarget
-      start.lock          # 只在启动窗口存在，准备完成后删除
+      start.lock          # 只在启动窗口存在，先创建文件、再写入 pid，准备完成后删除
   desktop-attachments/
     client-helper -> <PASEO_HOME>/client-helper/ready
 ```
@@ -156,7 +157,9 @@ daemon 插件通过本机 link service 请求通道。server 在插件加载时�
 
 `clientId` 是目标上报方的 helperId；带上它时只使用该 helper 的通道，不带时使用当前活跃 client。活跃 client 按最后一次用户交互选择，没有交互记录时按最后订阅。`requestedBy` 只用于审计和面板展示，不参与权限判断。
 
-调用方在配对完成前断开时，server 会取消这次 tunnel；配对完成后调用方只半关闭写端时，通道继续保留，回复仍然可以传回去。
+调用方在配对完成前断开时，server 会取消这次 tunnel；配对完成后调用方只半关闭写端时，通道继续保留，回复仍然可以传回去。查询响应和错误应答是这条连接上唯一的内容，写完就由 server 彻底关闭连接，不等调用方先关。
+
+同一路径属于先启动的实例。Unix 上插件加载时先探测这个 socket：能连上，说明已经有另一个 daemon 的 link service 在监听，后启动的实例启动失败（`ready` 拒绝，错误是 `<路径> 上已经有另一个 daemon 的 link service 在监听`），既不删文件也不抢占，先启动的实例照常服务；连不上但文件还在（`ECONNREFUSED`），说明它上次是异常退出留下的，清掉后再监听。Paseo 允许用不同的 `--id` 把同一目录装两次，两个安装共用 PASEO_HOME 和这个 socket，这种情况由先启动的实例提供服务。Windows 命名管道上不做这一步探测。
 
 link service 的 socket 目录要求是当前用户拥有的 0700 真实目录，符号链接会被拒绝；Windows 使用命名管道的默认访问控制。安全模型假定 Paseo 插件可信，其他 OS 用户和网页不可信。
 
@@ -178,17 +181,18 @@ host 代理是 Paseo 桌面端为远程 host 维护的本机 SOCKS5：Electron m
 
 - 读取 `globalThis.__paseoHostRuntimeStore` 上的 store，取这个 host 保存的连接和当前活跃连接。判定规则按 Paseo 自己的 `classifyHostBrowserRouting` 移植：本机 host（directSocket、directPipe 或 endpoint 是 loopback 的 directTcp）不需要代理；多跳路由的 host 不支持；host 不在线时等下一轮；其余情况用活跃连接拼出 target。Paseo 还要求 daemon 声明 `features.networkTunnel`（0.18.0 起才有），本插件本身就要求 Paseo 0.18.0 以上，这一条不单独检查
 - 判定为远程 host 时，下面几种情况调用 `paseoDesktop.browser.ensureHostProxy({ serverId, target })`，其余时候只查询状态并返回已有的端口：
-  - 活跃连接的 target 变了，也就是用户在 Paseo 里换了连接。切换连接时 Paseo 会短暂经过 `connecting`，5 秒一次的轮询可能完全看不到这一段，所以 target 的变化单独和上一轮记下的 target 比较。主进程发现 target 不同，会关闭旧 tunnel 并按新 target 重连
-  - host 从非 online 回到 online，且 tunnel 的状态不是 `ready`。这一轮带 `forceReconnect: true` 立即重建。tunnel 已是 `ready` 时不动它：打开过内置浏览器的 host 在上线那一刻已经被 Paseo 自己的恢复逻辑强制重连过，轮询晚到的这一轮再来一次，会把刚恢复的 tunnel 和上面的流再断一次；真正的半开 tunnel 由 Paseo 的 mux 心跳在超时后关闭并转为 `reconnecting`，下次 SOCKS5 使用时按需重连
+  - 本插件实例第一次见到这个远程 host。主进程里的条目可能是上一个插件实例（reload、停用后重新启用）留下的，里面的 target 不一定还是现在选中的连接，所以每个实例第一次判定为远程 host 的那一轮都要把当前 target 交给主进程同步一次。这一轮不带 `forceReconnect`，target 没变时主进程什么都不做
+  - 活跃连接的 target 变了，也就是用户在 Paseo 里换了连接。切换连接时 Paseo 会短暂经过 `connecting`，5 秒一次的轮询可能完全看不到这一段，所以 target 的变化单独和上一轮记下的 target 比较。主进程发现 target 不同，会关闭旧 tunnel 并按新 target 重连。target 变了、tunnel 还没就绪而 host 又正好恢复上线时，这一轮同时满足下一条
+  - host 从非 online 回到 online，且 tunnel 的状态不是 `ready`。这一轮带 `forceReconnect: true` 立即重建，这是唯一带 `forceReconnect` 的情况。tunnel 已是 `ready` 时不动它：打开过内置浏览器的 host 在上线那一刻已经被 Paseo 自己的恢复逻辑强制重连过，轮询晚到的这一轮再来一次，会把刚恢复的 tunnel 和上面的流再断一次；真正的半开 tunnel 由 Paseo 的 mux 心跳在超时后关闭并转为 `reconnecting`，下次 SOCKS5 使用时按需重连
   - 代理还没启动，或状态是 `error`
 
 轮询看不到 host 被移除的那一刻：Paseo 移除 host 时会卸载这个 host 的会话，随即停掉插件 client，轮询也跟着结束。释放因此放在插件退出时：`plugins/client-bridge/index.client.tsx` 的清理函数调用 `releaseHostProxyIfHostGone`，发现 host 已经不在桌面端 host 列表里，就调用 `paseoDesktop.browser.releaseHostProxy` 释放主进程里的条目。Paseo 自己只释放经它的浏览器入口启动的 host，插件直接调 preload 创建的条目不在其中。
 
 host 还在列表里时，清理函数不释放。插件 reload、停用或卸载都会走到这里，而打开过内置浏览器的 host 的代理可能正被 Paseo 自己的浏览器使用；留着它，reload 后的新实例也能直接复用，不用重建 tunnel。代价是：只由插件启动的代理，如果之后插件被卸载而 host 一直留着，要等 Paseo 退出才释放。
 
-`ensureHostProxy` 以 serverId 为键，Paseo 自己的浏览器 tab 和本插件走的是同一个入口，谁先调用都只有一个 SOCKS5 listener。代理已存在且 target 没变时本插件只查询状态，不会重复启动，也不会重建已有的 tunnel。
+`ensureHostProxy` 以 serverId 为键，Paseo 自己的浏览器 tab 和本插件走的是同一个入口，谁先调用都只有一个 SOCKS5 listener。本实例同步过 target 之后，代理已存在且 target 没变时只查询状态，不会重复启动，也不会重建已有的 tunnel；每个实例的第一个远程轮次会多调用一次 `ensureHostProxy`，target 没变时这一次调用不改动任何东西。
 
-检查和 helper 的轮询相互独立。`ensureHostProxy` 要等主进程把 tunnel 建好才返回，申请 ticket 和连接远端各有超时，所以 client 插件不等它，helper 的健康检查和订阅不会被拖慢；同一时间只跑一个检查，上一轮没结束时跳过本轮，插件停止后才返回的结果直接丢弃。
+检查和 helper 的轮询相互独立。`ensureHostProxy` 要等主进程把 tunnel 建好才返回，申请 ticket 和连接远端各有超时，所以 client 插件不等它，helper 的健康检查和订阅不会被拖慢；同一时间只跑一个检查，上一轮没结束时跳过本轮，插件停止后才返回的结果直接丢弃。插件停止时还在等状态查询的检查会被中止：等到查询返回、正要调用 `ensureHostProxy` 时发现中止信号就放弃本轮，不会在退出清理释放代理之后又把它建出来。已经发出的 `ensureHostProxy` 不会被中止，它和退出清理发出的释放走同一条 IPC 通道，主进程按到达顺序处理，先建出来的条目随即被释放。
 
 自动检查最近一轮判定为 `not-needed`（host 切到了本机连接）时，client 插件转发 tunnel 不再把残留的旧 SOCKS5 端口交给 helper，helper 直接连 daemon 的 loopback。
 
@@ -199,6 +203,7 @@ host 还在列表里时，清理函数不释放。插件 reload、停用或卸�
 Paseo 插件本身是可信的。helper 防的是其他 OS 用户、网页和误连：
 
 - HTTP 只监听 `127.0.0.1`，请求必须带 `Authorization: Bearer <token>`，token 用 `timingSafeEqual` 比较
+- `/health` 支持挑战应答：命令行动作（`start`、`status`、`stop`、`background`）在请求头 `x-paseo-helper-challenge` 里带一个随机挑战，应答里的 `proof` 是 helper 用 token 对挑战算出的 HMAC-SHA256，校验通过才算有效应答。不知道 token 的服务算不出 `proof`，`stop` 也就不会按它的应答结束 PID
 - 校验 `Host`，只接受 `127.0.0.1:<port>` 和 `localhost:<port>`
 - `Origin` 只放行 `paseo://app` 和 `http://localhost:*`、`http://127.0.0.1:*`；CORS 只回显放行的 Origin
 - 请求体有大小限制，只提供 `/health` 和 `/tunnel`，没有命令执行、文件读取或关闭接口
@@ -206,6 +211,8 @@ Paseo 插件本身是可信的。helper 防的是其他 OS 用户、网页和误
 - link service 只接受本机同用户连接，请求体有大小限制，socket 目录拒绝符号链接
 
 接受的边界：同一用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service。token 不进入日志、审计事件或面板；面板只显示 helper 状态、client 注册和 tunnel 记录。helper 使用桌面端 host 代理的本地 SOCKS5 回连 daemon，该代理只接受与桌面应用同一用户的进程，因此 helper 必须和桌面应用运行在同一用户下。
+
+Windows 上的文件权限是另一回事：Node 的 `chmod` 在 Windows 上不改变 ACL，`client-helper`、`ready` 目录和 `ready.json` 的权限都继承自 `<PASEO_HOME>`。默认的 `%USERPROFILE%\.paseo` 只对当前用户、SYSTEM 和 Administrators 开放，继承下来没有问题；如果把 `PASEO_HOME` 指到 `C:\` 根目录、`ProgramData` 这类本机其他用户可读的位置，其他用户就能读到 `ready.json` 里的 token，也就能冒充调用方访问 helper。helper 不检查也不修正 `PASEO_HOME` 的 ACL，选用自定义 home 时要自己保证目录只对当前用户开放。
 
 host 代理由插件自动启动，读取的是同一 renderer 里的内部状态，不引入新的凭据或跨用户通道；Paseo 对 SOCKS5 客户端的同用户校验不受影响。
 
