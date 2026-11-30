@@ -1,4 +1,4 @@
-import { chmodSync, rmSync } from "node:fs";
+import { chmodSync, rmSync, statSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { openLinkTunnel } from "./link-client";
@@ -34,6 +34,25 @@ function samePath(a: string, b: string): boolean {
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+/**
+ * 两个路径是否指向同一个 socket。回退目标不会指向一个不存在的 socket，所以只要两边都能取到文件就按 inode 比较：
+ * 路径经过符号链接或换了一种拼写（macOS 的 /var 与 /private/var）时字符串不同，但连接它会连回本插件自己的
+ * listener，再回退又连回自己，ssh 客户端的请求永远得不到应答。
+ * Windows 命名管道没有这类别名，只比较路径。
+ */
+function sameSocket(a: string, b: string): boolean {
+  if (samePath(a, b)) return true;
+  if (process.platform === "win32") return false;
+  try {
+    const left = statSync(a);
+    const right = statSync(b);
+    return left.dev === right.dev && left.ino === right.ino;
+  } catch {
+    // 取不到文件时不会是同一个 socket；回退连接会按自己的失败路径给客户端回 SSH_AGENT_FAILURE。
+    return false;
+  }
+}
+
 function pipeSockets(left: Socket, right: Socket): void {
   left.pipe(right);
   right.pipe(left);
@@ -49,7 +68,43 @@ function pipeSockets(left: Socket, right: Socket): void {
 
 function sendFailure(socket: Socket): void {
   if (socket.destroyed) return;
-  socket.end(SSH_AGENT_FAILURE);
+  // 写完失败应答就彻底关闭连接；只 end() 的话对端不关自己那一侧时连接会一直留着。
+  socket.end(SSH_AGENT_FAILURE, () => socket.destroy());
+}
+
+/**
+ * 清掉同一路径上残留的 socket 文件；路径上已经有监听时抛错，不抢占。
+ * Paseo 允许用不同的 --id 把同一目录装两次（两个安装共用一份代码和 PASEO_HOME），后启动的实例直接
+ * 删文件再监听的话，先启动实例的 listener 就再也连不上。两个实例的 hook 注入哪个路径都一样能用，
+ * 留先启动的那个。
+ */
+function removeStaleSocket(socketPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const probe = connect({ path: socketPath });
+    probe.once("connect", () => {
+      probe.destroy();
+      reject(new Error(`${socketPath} 上已经有另一个 ssh-agent listener 在监听`));
+    });
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      probe.destroy();
+      if (error.code === "ENOENT") {
+        // 路径上什么都没有，不需要清理。
+        resolve();
+        return;
+      }
+      if (error.code !== "ECONNREFUSED") {
+        reject(error);
+        return;
+      }
+      // 上次异常退出留下的 socket 文件，没有进程在监听。
+      try {
+        rmSync(socketPath, { force: true });
+        resolve();
+      } catch (removeError) {
+        reject(removeError instanceof Error ? removeError : new Error(String(removeError)));
+      }
+    });
+  });
 }
 
 function waitForConnect(socket: Socket, timeoutMs: number): Promise<void> {
@@ -83,7 +138,6 @@ export function createSshAgentBridge(options: SshAgentBridgeOptions): SshAgentBr
   const liveSockets = new Set<Socket>();
   let server: Server | null = null;
   let available = false;
-  let failed = false;
   let closed = false;
   // 只有本进程成功 bind 过 socket 才能删除它；prepareSocketDir 失败时路径可能
   // 落在符号链接指向的目录里，close 不能按原路径 rmSync。
@@ -100,7 +154,7 @@ export function createSshAgentBridge(options: SshAgentBridgeOptions): SshAgentBr
 
   function fail(error: unknown): void {
     available = false;
-    failed = true;
+    console.error(`[ssh-agent-bridge] ssh-agent 监听启动失败：${errorMessage(error)}`);
     rejectReady(error instanceof Error ? error : new Error(String(error)));
   }
 
@@ -116,7 +170,7 @@ export function createSshAgentBridge(options: SshAgentBridgeOptions): SshAgentBr
 
   function fallbackToLocal(local: Socket): void {
     const fallback = options.fallbackSocketPath;
-    if (!fallback || samePath(fallback, socketPath)) {
+    if (!fallback || sameSocket(fallback, socketPath)) {
       sendFailure(local);
       return;
     }
@@ -190,16 +244,17 @@ export function createSshAgentBridge(options: SshAgentBridgeOptions): SshAgentBr
       });
   }
 
-  if (socketDir) {
-    try {
+  const start = async (): Promise<void> => {
+    if (socketDir) {
       prepareSocketDir(socketDir);
-      rmSync(socketPath, { force: true });
-    } catch (error) {
-      fail(error);
+      // 同一路径属于先启动的实例：路径上已有监听时 removeStaleSocket 抛错，残留的 socket 文件则清掉。
+      await removeStaleSocket(socketPath);
     }
-  }
-
-  if (!closed && !failed) {
+    if (closed) {
+      // 探测期间插件被停掉，listener 不再创建；结束等待，等着 ready 的 hook 拿到的是 availablePath 的 null。
+      resolveReady();
+      return;
+    }
     const listenServer = createServer({ allowHalfOpen: true }, handleConnection);
     server = listenServer;
     listenServer.once("error", fail);
@@ -225,7 +280,8 @@ export function createSshAgentBridge(options: SshAgentBridgeOptions): SshAgentBr
       });
       console.error(`[ssh-agent-bridge] ssh-agent 监听已启动：${socketPath}`);
     });
-  }
+  };
+  void start().catch(fail);
 
   return {
     ready,
