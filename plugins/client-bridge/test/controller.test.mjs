@@ -90,9 +90,11 @@ function createEnv(overrides = {}) {
     health: null,
     tunnel: null,
     hostProxy: null,
+    maintainHostProxy: async () => ({ state: "not-needed" }),
     ...overrides,
   };
   const activity = [];
+  const maintainCalls = [];
   const env = {
     desktopAvailable: () => settings.desktop,
     platform: () => settings.platform,
@@ -106,6 +108,10 @@ function createEnv(overrides = {}) {
         if (index >= 0) activity.splice(index, 1);
       };
     },
+    maintainHostProxy: async () => {
+      maintainCalls.push(Date.now());
+      return await settings.maintainHostProxy();
+    },
     fetch: async (input, init) => {
       const url = String(input);
       if (url.endsWith("/health")) {
@@ -114,7 +120,7 @@ function createEnv(overrides = {}) {
       return settings.tunnel ? settings.tunnel(init) : jsonResponse({ ok: true });
     },
   };
-  return { env, settings, activity };
+  return { env, settings, activity, maintainCalls };
 }
 
 test("helper 健康时注册订阅，停止时释放", { timeout: 15000 }, async (t) => {
@@ -316,4 +322,86 @@ test("旧订阅的关闭回调不清掉新订阅", { timeout: 15000 }, async (t)
   await delay(100);
   assert.equal(getBridgeState().subscribed, true);
   assert.equal(second.released, false);
+});
+
+test("helper 未运行时也会检查 host 代理，结论进入状态", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env, maintainCalls } = createEnv({
+    ready: null,
+    maintainHostProxy: async () => ({ state: "ready", socksPort: 41234 }),
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+
+  await waitFor(
+    () => getBridgeState().phase === "waiting-helper" && getBridgeState().hostProxy !== null,
+    { message: "没有记录 host 代理检查结论" },
+  );
+  assert.deepEqual(getBridgeState().hostProxy, { state: "ready", socksPort: 41234 });
+  assert.equal(maintainCalls.length, 1, "第一轮轮询应检查一次 host 代理");
+  assert.equal(fake.subscribes.length, 0);
+});
+
+test("host 代理检查抛错时记为 error，不影响 helper 就绪和订阅", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env } = createEnv({
+    maintainHostProxy: async () => {
+      throw new Error("读取失败");
+    },
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+
+  await waitFor(
+    () => getBridgeState().subscribed && getBridgeState().hostProxy !== null,
+    { message: "没有记录 host 代理检查结论" },
+  );
+  assert.equal(getBridgeState().phase, "ready");
+  assert.deepEqual(getBridgeState().hostProxy, { state: "error", message: "读取失败" });
+  assert.equal(fake.subscribes.length, 1);
+});
+
+test("后续每一轮轮询都会重新检查 host 代理", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env, settings, maintainCalls } = createEnv({
+    maintainHostProxy: async () => ({
+      state: "waiting",
+      message: "host 未在线，上线后会自动启动 host 代理",
+    }),
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(
+    () => getBridgeState().subscribed && getBridgeState().hostProxy?.state === "waiting",
+    { message: "没有记录 host 代理等待状态" },
+  );
+
+  settings.maintainHostProxy = async () => ({ state: "ready", socksPort: 41234 });
+  // 订阅的关闭回调会立即触发下一轮轮询，不用等 5 秒的定时器。
+  fake.subscribes[0].options.onClosed({});
+  await waitFor(
+    () =>
+      maintainCalls.length === 2 &&
+      getBridgeState().subscribed &&
+      getBridgeState().hostProxy?.state === "ready",
+    { message: "下一轮没有重新检查 host 代理" },
+  );
+  assert.deepEqual(getBridgeState().hostProxy, { state: "ready", socksPort: 41234 });
+});
+
+test("非桌面客户端不检查 host 代理并说明原因", { timeout: 15000 }, async (t) => {
+  const fake = createFakeClient();
+  const { env, maintainCalls } = createEnv({ desktop: false });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+
+  await waitFor(
+    () => getBridgeState().phase === "unsupported" && getBridgeState().hostProxy !== null,
+    { message: "没有给出 host 代理不可用的说明" },
+  );
+  assert.deepEqual(getBridgeState().hostProxy, {
+    state: "unsupported",
+    message: "只在 Paseo 桌面应用中可用",
+  });
+  assert.equal(maintainCalls.length, 0);
 });

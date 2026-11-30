@@ -1,5 +1,6 @@
 import type { SubscriptionEvent } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
+import type { HostProxyAutoOutcome } from "./host-proxy";
 import {
   clientLinkFail,
   clientLinkSubscription,
@@ -32,6 +33,11 @@ export interface ClientBridgeEnvironment {
   readHostProxy(): Promise<HostProxyInfo | null>;
   /** 监听桌面端用户交互；native 返回 no-op，由 index.client.tsx 注入。 */
   subscribeActivity(onActivity: () => void): () => void;
+  /**
+   * 检查桌面端的 host 代理（桌面端为远程 host 维护的本机 SOCKS5），未启动且 host 在线时拉起。
+   * 每轮轮询调用一次，见 client/host-proxy.ts；helper 是否就绪都要调用。
+   */
+  maintainHostProxy(): Promise<HostProxyAutoOutcome>;
   fetch: typeof globalThis.fetch;
 }
 
@@ -47,6 +53,8 @@ export interface BridgeState {
   activeClientId: string | null;
   clients: ClientEntry[];
   subscribed: boolean;
+  /** 最近一轮 host 代理检查的结论；首个轮询完成前为 null。 */
+  hostProxy: HostProxyAutoOutcome | null;
 }
 
 let state: BridgeState = {
@@ -56,6 +64,7 @@ let state: BridgeState = {
   activeClientId: null,
   clients: [],
   subscribed: false,
+  hostProxy: null,
 };
 
 const listeners = new Set<() => void>();
@@ -349,6 +358,20 @@ export function startClientBridge(
     }
   }
 
+  /**
+   * host 代理的检查和 helper 无关：插件加载后第一轮轮询就要保证远程 host 的 SOCKS5 已经起来。
+   * 这里兜住注入实现抛出的意外错误，避免它被 tick 的 catch 当成 helper 不可用。
+   */
+  async function refreshHostProxy(): Promise<void> {
+    let hostProxy: HostProxyAutoOutcome;
+    try {
+      hostProxy = await env.maintainHostProxy();
+    } catch (error) {
+      hostProxy = { state: "error", message: errorMessage(error) };
+    }
+    update({ hostProxy });
+  }
+
   async function reconcile(): Promise<void> {
     if (!env.desktopAvailable()) {
       releaseSubscription();
@@ -359,9 +382,12 @@ export function startClientBridge(
         problem: "只在 Paseo 桌面应用中可用",
         activeClientId: null,
         clients: [],
+        hostProxy: { state: "unsupported", message: "只在 Paseo 桌面应用中可用" },
       });
       return;
     }
+
+    await refreshHostProxy();
 
     const ready = await env.readReady();
     if (!ready) {
@@ -468,7 +494,7 @@ export function startClientBridge(
     currentReady = null;
   }
 
-  update({ phase: "unsupported", helper: null, problem: null, subscribed: false });
+  update({ phase: "unsupported", helper: null, problem: null, subscribed: false, hostProxy: null });
   kick();
 
   return stop;

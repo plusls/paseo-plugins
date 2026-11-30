@@ -14,6 +14,7 @@ import {
   desktopBridgePlatform,
   readHostProxyStatus,
 } from "./desktop";
+import type { HostProxyAutoOutcome } from "./host-proxy";
 
 const START_HELPER_BASE =
   "https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin";
@@ -21,6 +22,21 @@ const START_HELPER_BASE =
 function startCommand(platform: string | null): string {
   if (platform === "win32") return `irm ${START_HELPER_BASE}/start-helper.ps1 | iex`;
   return `curl -fsSL ${START_HELPER_BASE}/start-helper.sh | sh`;
+}
+
+function hostProxyOutcomeText(outcome: HostProxyAutoOutcome): string {
+  switch (outcome.state) {
+    case "ready":
+      return `插件已自动启动 host 代理，SOCKS5 127.0.0.1:${outcome.socksPort}`;
+    case "not-needed":
+      return "daemon 在本机直连，不需要 host 代理。";
+    case "waiting":
+      return outcome.message;
+    case "unsupported":
+      return `插件无法自动启动 host 代理：${outcome.message}`;
+    case "error":
+      return `自动启动 host 代理失败：${outcome.message}`;
+  }
 }
 
 const pad = (value: number) => String(value).padStart(2, "0");
@@ -161,6 +177,11 @@ export function ClientBridgePanel({
   );
 
   const tone = helperTone(bridge);
+  // 自动检查的结论比 2 秒一次的状态查询新，端口以两者中先拿到的为准。
+  const hostProxyAuto = bridge.hostProxy;
+  const hostProxyPort =
+    hostProxyQuery.data?.socksPort ??
+    (hostProxyAuto?.state === "ready" ? hostProxyAuto.socksPort : null);
   const headlineStyle =
     tone === "ready" ? styles.success : tone === "unsupported" ? styles.muted : styles.warning;
   const snapshot = snapshotQuery.data ?? null;
@@ -184,7 +205,8 @@ export function ClientBridgePanel({
         <Text style={styles.title}>Client Bridge</Text>
         <Text style={styles.muted}>
           给 daemon 插件提供到桌面客户端所在机器 tcp/pipe/unix 资源的通用字节通道。上半部分是本机
-          helper，下半部分是 daemon 端状态；helper 不随插件自动启动。
+          helper 和 host 代理，下半部分是 daemon 端状态；host 代理由插件自动启动，helper
+          需要手动启动。
         </Text>
       </View>
 
@@ -223,9 +245,7 @@ export function ClientBridgePanel({
           <Text style={styles.rowTitle}>host 代理</Text>
           <View style={styles.card}>
             <Text style={styles.text} selectable>
-              {hostProxyQuery.data?.socksPort
-                ? `SOCKS5 127.0.0.1:${hostProxyQuery.data.socksPort}`
-                : "未初始化"}
+              {hostProxyPort ? `SOCKS5 127.0.0.1:${hostProxyPort}` : "未启动"}
             </Text>
             {hostProxyQuery.data?.status ? (
               <Text style={styles.muted} selectable>
@@ -239,15 +259,18 @@ export function ClientBridgePanel({
             ) : null}
             <Text style={styles.muted}>
               远程 daemon 的 tunnel 经这个本地 SOCKS5 回连 daemon
-              的 loopback；同机部署不需要。
+              的 loopback；同机部署不需要。插件加载后每轮自动检查和启动。
             </Text>
-            {hostProxyQuery.data?.socksPort ? null : (
+            {hostProxyPort ? null : (
               <>
-                {hostProxyQuery.data?.status ? null : (
-                  <Text style={styles.muted} selectable>
-                    桌面端尚未为该 host 建立代理。
+                {hostProxyAuto ? (
+                  <Text
+                    style={hostProxyAuto.state === "error" ? styles.danger : styles.muted}
+                    selectable
+                  >
+                    {hostProxyOutcomeText(hostProxyAuto)}
                   </Text>
-                )}
+                ) : null}
                 {navigation?.openBrowser ? (
                   <Pressable
                     accessibilityRole="button"
@@ -261,7 +284,7 @@ export function ClientBridgePanel({
                       })
                     }
                   >
-                    <Text style={styles.text}>打开内置浏览器初始化</Text>
+                    <Text style={styles.text}>手动初始化：打开一次内置浏览器</Text>
                   </Pressable>
                 ) : null}
               </>

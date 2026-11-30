@@ -7,12 +7,13 @@ import {
   readHelperReadyFile,
   readHostProxyInfo,
 } from "./client/desktop";
+import { maintainHostProxy as maintainDesktopHostProxy } from "./client/host-proxy";
 import { ClientBridgePanel } from "./client/panel";
 import { subscribeUserActivity } from "./client/web";
 
 export default function contribute(client: PluginClientContext) {
   // 插件安装在自己的 host 上；hosts.list().self 就是本 daemon 的 serverId，
-  // 用它读取桌面端为该 host 维护的本地 SOCKS5。
+  // 用它读写桌面端为该 host 维护的本地 SOCKS5。
   let serverIdPromise: Promise<string | null> | null = null;
   function readServerId(): Promise<string | null> {
     serverIdPromise ??= client.paseo.hosts
@@ -35,6 +36,13 @@ export default function contribute(client: PluginClientContext) {
       return serverId ? readHostProxyInfo(serverId) : null;
     },
     subscribeActivity: subscribeUserActivity,
+    maintainHostProxy: async () => {
+      const serverId = await readServerId();
+      if (!serverId) {
+        return { state: "waiting", message: "暂时拿不到 daemon 的 serverId，下一轮重试" };
+      }
+      return await maintainDesktopHostProxy(serverId);
+    },
     fetch: (input, init) => fetch(input, init),
   });
   const removePanel = client.addWorkspacePanel({

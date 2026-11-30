@@ -19,6 +19,7 @@
     "server/service.ts",
     "server/socket.ts",
     "server/paseo-home.ts",
-    "client/controller.ts"
+    "client/controller.ts",
+    "client/host-proxy.ts"
   ]
 }

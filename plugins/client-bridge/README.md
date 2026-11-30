@@ -9,7 +9,7 @@ ssh-agent 转发由独立的 [ssh-agent-bridge](../ssh-agent-bridge/README.md) �
 - **插件 server**：跑在 daemon 上，维护已注册的桌面客户端，按最后一次用户交互选出活跃 client；没有交互记录时按最后订阅。插件加载时启动两个 listener：
   - 一个常驻 TCP listener，监听 `127.0.0.1` 的随机端口，供 helper 回连并对接字节流；
   - 一个本机 link service，监听 Unix socket 或 Windows 命名管道，供其他 daemon 插件发起连接。
-- **插件 client**：跑在桌面客户端里，低频读取 helper 的 `ready.json`，调用 `/health` 确认可用后订阅到 daemon；监听桌面端的焦点、指针、键盘、滚轮、触摸和可见性变化，节流上报用户交互。收到 tunnel 事件后读取该 host 的本地 host 代理 SOCKS5 端口，请求 helper 的 `/tunnel`，失败时通过 `client-link.fail` 回报。
+- **插件 client**：跑在桌面客户端里，低频读取 helper 的 `ready.json`，调用 `/health` 确认可用后订阅到 daemon；每轮轮询同时检查该 host 的 host 代理，远程 host 在线而代理未启动时自动拉起；监听桌面端的焦点、指针、键盘、滚轮、触摸和可见性变化，节流上报用户交互。收到 tunnel 事件后读取该 host 的本地 host 代理 SOCKS5 端口，请求 helper 的 `/tunnel`，失败时通过 `client-link.fail` 回报。
 - **client helper**：跑在桌面客户端所在机器上，是一个独立的 `client-helper.cjs`。它监听 `127.0.0.1`，连接本机的 `tcp`、`pipe`、`unix` 目标，并和 daemon 的常驻 listener 对接待转发的字节流。helper 不执行命令，也没有关闭接口。
 
 ## 使用前提
@@ -17,7 +17,7 @@ ssh-agent 转发由独立的 [ssh-agent-bridge](../ssh-agent-bridge/README.md) �
 - Paseo 0.18.0 或更高版本
 - 桌面客户端所在机器能找到 Paseo 或 Node，用来运行 helper；daemon 不需要额外安装 Node
 - 桌面客户端所在的 Paseo home 与 helper 使用同一个 `PASEO_HOME`。默认都是 `~/.paseo`；设置了自定义 home 时，启动 helper 的终端也要设置相同的值
-- daemon 的 tunnel listener 只在 `127.0.0.1` 上监听。daemon 与客户端在同一台机器，或 WSL2 使用 mirrored 网络这类 localhost 互通的环境，helper 直接连接即可。远程 daemon 需要 Paseo 桌面端已为该 host 初始化 host 代理：在该 host 的 workspace 里打开一次内置浏览器，桌面端会起一个本地 SOCKS5，helper 通过它回连 daemon 宿主的 loopback。host 代理未初始化时，远程 tunnel 会失败并提示先初始化
+- daemon 的 tunnel listener 只在 `127.0.0.1` 上监听。daemon 与客户端在同一台机器，或 WSL2 使用 mirrored 网络这类 localhost 互通的环境，helper 直接连接即可。远程 daemon 需要桌面端为该 host 起一个本地 SOCKS5（host 代理），helper 通过它回连 daemon 宿主的 loopback。host 代理由插件自动启动，见下文“host 代理的自动启动”；自动启动不可用时，在该 host 的 workspace 里打开一次内置浏览器也能完成初始化
 
 ## 安装
 
@@ -170,6 +170,20 @@ link service 的 socket 目录要求是当前用户拥有的 0700 真实目录�
 
 `requestedBy` 只用于审计和面板展示，不参与权限判断。
 
+### host 代理的自动启动
+
+host 代理是 Paseo 桌面端为远程 host 维护的本机 SOCKS5：Electron main process 监听 `127.0.0.1` 的随机端口，把进来的连接经 relay、directTcp 或 remoteSsh 连接送到 daemon 宿主机，再从那里访问目标地址。它在 Paseo 退出或 host 从 host 列表移除时释放，关掉内置浏览器 tab 不会释放。
+
+启动它需要的连接参数（Paseo 里叫 `DesktopBrowserProxyTarget`）只存在于桌面端 renderer 的 host runtime store 里，插件 API 拿不到，所以插件直接从 renderer 的内部状态里读。插件 client 每轮轮询（间隔见 `plugins/client-bridge/client/controller.ts` 的 `POLL_MS`）调用 `plugins/client-bridge/client/host-proxy.ts` 的 `maintainHostProxy`：
+
+- 读取 `globalThis.__paseoHostRuntimeStore` 上的 store，取这个 host 保存的连接和当前活跃连接。判定规则按 Paseo 自己的 `classifyHostBrowserRouting` 移植：本机 host（directSocket、directPipe 或 endpoint 是 loopback 的 directTcp）不需要代理；多跳路由的 host 不支持；host 不在线时等下一轮；其余情况用活跃连接拼出 target。Paseo 还要求 daemon 声明 `features.networkTunnel`（0.18.0 起才有），本插件本身就要求 Paseo 0.18.0 以上，这一条不单独检查
+- 代理已有端口且状态不是 `error` 时只返回现状；否则调用 `window.paseoDesktop.browser.ensureHostProxy({ serverId, target })`
+- host 从非 online 回到 online 的那一轮带 `forceReconnect: true`，替换可能已经半开的 tunnel
+
+`ensureHostProxy` 以 serverId 为键，Paseo 自己的浏览器 tab 和本插件走的是同一个入口，谁先调用都只有一个 SOCKS5 listener。代理已存在时本插件只查询状态，不会重复启动，也不会重建已有的 tunnel。
+
+`globalThis.__paseoHostRuntimeStore` 和 `paseoDesktop.browser.ensureHostProxy` 都是 Paseo 的内部结构，不属于插件 API。Paseo 改动它们时自动启动会失效：`maintainHostProxy` 返回 `unsupported` 或 `waiting`，面板显示原因并保留手动入口，即在该 host 的 workspace 里打开一次内置浏览器。
+
 ## 安全边界
 
 Paseo 插件本身是可信的。helper 防的是其他 OS 用户、网页和误连：
@@ -183,6 +197,8 @@ Paseo 插件本身是可信的。helper 防的是其他 OS 用户、网页和误
 
 接受的边界：同一用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service。token 不进入日志、审计事件或面板；面板只显示 helper 状态、client 注册和 tunnel 记录。helper 使用桌面端 host 代理的本地 SOCKS5 回连 daemon，该代理只接受与桌面应用同一用户的进程，因此 helper 必须和桌面应用运行在同一用户下。
 
+host 代理由插件自动启动，读取的是同一 renderer 里的内部状态，不引入新的凭据或跨用户通道；Paseo 对 SOCKS5 客户端的同用户校验不受影响。
+
 ## 面板
 
 安装插件后，在 Paseo 的 workspace 面板里打开 `Client Bridge`。面板分成两部分：
@@ -190,7 +206,7 @@ Paseo 插件本身是可信的。helper 防的是其他 OS 用户、网页和误
 本机 helper：
 
 - helper 是否就绪、端口、PID、版本、启动时间、`helperId`
-- 该 host 的本地 host 代理状态和 SOCKS5 端口；未初始化时可以打开一次内置浏览器完成初始化
+- 该 host 的本地 host 代理状态和 SOCKS5 端口，以及自动检查的结论；自动启动不可用时显示原因，并提供“手动初始化：打开一次内置浏览器”作为入口
 - 需要时显示当前平台的 helper 启动命令
 
 daemon 端：

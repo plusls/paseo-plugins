@@ -22,7 +22,7 @@ daemon 的插件 server 创建假 socket 和一个目标追踪器，并把 `ssh-
 
 - Paseo 0.18.0 或更高版本
 - 已安装 client-bridge，且桌面客户端所在机器的 helper 正在运行
-- daemon 与桌面客户端必须能互通；同机或 localhost 互通时直连，远程 host 需要 Paseo 桌面端已初始化 host 代理（打开过内置浏览器）
+- daemon 与桌面客户端必须能互通；同机或 localhost 互通时直连，远程 host 的 host 代理由 client-bridge 的 client 插件自动启动，自动启动不可用时需要手动打开一次内置浏览器，见 [client-bridge OVERVIEW](../client-bridge/OVERVIEW.md)
 
 ## 设置
 
