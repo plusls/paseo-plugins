@@ -877,7 +877,13 @@ async function startHelperInBackground(paths: HelperPaths): Promise<void> {
     detached: true,
     windowsHide: true,
     stdio: ["ignore", outFd, errFd],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CLIENT_HELPER_BACKGROUND: "1" },
+    // cwd 换成了 helper 目录；PASEO_HOME 是相对路径时，子进程按新 cwd 解析会落到别处，所以固定传解析好的绝对路径。
+    env: {
+      ...process.env,
+      PASEO_HOME: paths.paseoHome,
+      ELECTRON_RUN_AS_NODE: "1",
+      CLIENT_HELPER_BACKGROUND: "1",
+    },
   });
   // 子进程已经继承了日志 fd；父进程关掉自己的副本，等待期间不再占着句柄。
   fs.closeSync(outFd);

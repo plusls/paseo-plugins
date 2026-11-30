@@ -20,6 +20,8 @@ import test from "node:test";
 import {
   delay,
   freePort,
+  helperEnv,
+  helperPath,
   httpRequest,
   makeTempHome,
   readyPath,
@@ -369,6 +371,54 @@ test("background 启动脱离控制台的 helper，日志可查且发起进程�
   assert.match(stopped.stdout, /已停止/);
   await waitFor(() => !isProcessAlive(ready.pid), { message: "stop 后 helper 没有退出" });
   assert.equal(existsSync(readyPath(home)), false);
+});
+
+test("background 把相对的 PASEO_HOME 解析成绝对路径后再交给子进程", { timeout: 30000 }, async (t) => {
+  const root = await makeTempHome();
+  const cwd = path.join(root, "cwd");
+  mkdirSync(cwd, { recursive: true });
+  // shell 里 PASEO_HOME 可以写成相对当前目录的路径；background 拉起的子进程 cwd 换成了 helper 目录。
+  const home = path.join(cwd, "relhome");
+  let helperPid = null;
+  t.after(async () => {
+    if (helperPid === null) {
+      try {
+        helperPid = readJson(readyPath(home)).pid;
+      } catch {
+        // 没有 ready.json 说明还没有 helper 被拉起
+      }
+    }
+    runHelper(home, "stop");
+    if (helperPid !== null && isProcessAlive(helperPid)) {
+      try {
+        process.kill(helperPid, "SIGKILL");
+      } catch {
+        // 进程在检查和发信号之间退出了
+      }
+    }
+    await removeDir(root);
+  });
+
+  const launcher = spawn(process.execPath, [helperPath, "background"], {
+    cwd,
+    env: helperEnv("relhome"),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const chunks = [];
+  launcher.stdout.on("data", (chunk) => chunks.push(chunk));
+  launcher.stderr.on("data", (chunk) => chunks.push(chunk));
+  const exitCode = await new Promise((resolve) => launcher.once("close", resolve));
+  const text = Buffer.concat(chunks).toString("utf8");
+  assert.equal(exitCode, 0, text);
+  assert.match(text, /已在后台启动/, text);
+
+  const ready = await waitForReady(home);
+  helperPid = ready.pid;
+  assert.equal(
+    existsSync(path.join(home, "client-helper", "relhome")),
+    false,
+    "子进程不能把自己的 cwd 当成 PASEO_HOME 的基准，在 helper 目录下再建一层 home",
+  );
 });
 
 test("background 在子进程提前退出时报告退出码和 stderr 日志", { timeout: 30000 }, async (t) => {
