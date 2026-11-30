@@ -1,5 +1,6 @@
 {
   "id": "human-tokens",
+  "name": "huken",
   "media": [],
   "requirements": {
     "paseo": ">=0.17.1"
