@@ -210,7 +210,10 @@ export function startClientBridge(
       });
   }
 
-  function markHelperUnavailable(reason: string): void {
+  function markHelperUnavailable(reason: string, ready: HelperReady | null): void {
+    // forwardTunnel 可能等了很久；这期间轮询已经换上了新的 ready 时，旧请求的失败与当前 helper 无关，
+    // 不能因此释放新 helper 的订阅。
+    if (currentReady !== ready) return;
     // 先释放订阅，daemon 就不会继续把新的 tunnel 推给一个已经不可达的 helper。
     releaseSubscription();
     currentReady = null;
@@ -228,7 +231,7 @@ export function startClientBridge(
     const ready = currentReady;
     if (!ready) {
       reportFailure(event.requestId, "helper 未运行");
-      markHelperUnavailable("helper 未运行");
+      markHelperUnavailable("helper 未运行", null);
       return;
     }
     const { signal, done } = timeoutSignal(TUNNEL_POST_TIMEOUT_MS);
@@ -266,7 +269,7 @@ export function startClientBridge(
         // 401/403 表示 token 或 Origin 已经不对，后续请求也不会成功；502 是目标连接失败，
         // helper 本身还活着，不应因此释放订阅。
         if (response.status === 401 || response.status === 403) {
-          markHelperUnavailable(`helper 拒绝了请求：HTTP ${response.status}`);
+          markHelperUnavailable(`helper 拒绝了请求：HTTP ${response.status}`, ready);
         }
       }
     } catch (error) {
@@ -274,7 +277,7 @@ export function startClientBridge(
         event.requestId,
         `请求 helper 失败：${errorMessage(error)}${hostProxyDetail(hostProxy)}`,
       );
-      markHelperUnavailable(`无法访问 helper：${errorMessage(error)}`);
+      markHelperUnavailable(`无法访问 helper：${errorMessage(error)}`, ready);
     } finally {
       done();
     }
@@ -326,7 +329,9 @@ export function startClientBridge(
               subscribed: false,
               problem: closed.error ? `订阅断开：${closed.error.message}` : null,
             });
-            kick();
+            // 建立失败的订阅也会先回调 onClosed、再让 handle.ready reject；那时由下面的 catch 收尾并等下一轮轮询，
+            // 这里不能再 kick，否则每轮都会立刻重试，订阅一直被拒绝时就成了紧循环。
+            if (active.live) kick();
           },
         },
       );

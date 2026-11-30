@@ -82,6 +82,37 @@ function createFakeClient() {
   return { context, subscribes, failures, rpcs };
 }
 
+/** daemon 一直拒绝订阅：按 Paseo 的实际顺序，先让 handle.ready reject，再同步回调 onClosed。 */
+function createRejectingClient() {
+  const subscribes = [];
+  const context = {
+    rpc() {
+      return Promise.resolve({ accepted: true, rejected: true });
+    },
+    subscribe(_contract, input, _onEvent, options) {
+      const record = { input, options, released: false };
+      let rejectReady;
+      const ready = new Promise((_resolve, reject) => {
+        rejectReady = reject;
+      });
+      record.handle = {
+        ready,
+        release: async () => {
+          record.released = true;
+        },
+      };
+      subscribes.push(record);
+      Promise.resolve().then(() => {
+        const error = new Error("daemon 拒绝了订阅");
+        rejectReady(error);
+        options.onClosed({ error });
+      });
+      return record.handle;
+    },
+  };
+  return { context, subscribes };
+}
+
 function createEnv(overrides = {}) {
   const settings = {
     desktop: true,
@@ -467,4 +498,61 @@ test("非桌面客户端不检查 host 代理并说明原因", { timeout: 15000 
     message: "只在 Paseo 桌面应用中可用",
   });
   assert.equal(maintainCalls.length, 0);
+});
+
+test("旧 helper 的失败响应不释放新 helper 的订阅", { timeout: 15000 }, async (t) => {
+  let finishTunnel;
+  const fake = createFakeClient();
+  const { env, settings } = createEnv({
+    // tunnel 请求挂起，模拟 helper 很久才回 401。
+    tunnel: () =>
+      new Promise((resolve) => {
+        finishTunnel = resolve;
+      }),
+  });
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+  await waitFor(() => getBridgeState().subscribed && fake.subscribes.length === 1, {
+    message: "没有建立订阅",
+  });
+  const oldHelper = fake.subscribes[0];
+
+  oldHelper.onEvent(tunnelEvent("request-slow"));
+  await waitFor(() => finishTunnel !== undefined, { message: "helper 没有收到 tunnel 请求" });
+
+  // 请求还没返回时 helper 重启了，轮询换上了新的 ready 并建立新订阅。
+  settings.ready = makeReady({ port: 4322, token: "B".repeat(43) });
+  settings.tunnel = () => jsonResponse({ error: "unauthorized" }, 401);
+  oldHelper.options.onClosed({});
+  await waitFor(
+    () =>
+      fake.subscribes.length === 2 &&
+      getBridgeState().subscribed &&
+      getBridgeState().helper?.port === 4322,
+    { message: "没有换上新 helper 的订阅" },
+  );
+  const newHelper = fake.subscribes[1];
+
+  finishTunnel(jsonResponse({ error: "unauthorized" }, 401));
+  await waitFor(() => fake.failures.length === 1, { message: "没有上报旧请求的失败" });
+  await delay(50);
+  assert.equal(newHelper.released, false, "旧请求的 401 不能释放新 helper 的订阅");
+  assert.equal(getBridgeState().subscribed, true);
+  assert.equal(getBridgeState().helper?.port, 4322);
+});
+
+test("订阅一直被拒绝时等下一轮轮询再试，不会立刻重连", { timeout: 15000 }, async (t) => {
+  const fake = createRejectingClient();
+  const { env } = createEnv();
+  // 这里的轮询间隔是 controller 固定的 5 秒，观察窗口远小于它，期间不应出现第二次订阅。
+  const stop = startClientBridge(fake.context, env);
+  t.after(stop);
+
+  await waitFor(() => fake.subscribes.length === 1 && /订阅失败/.test(getBridgeState().problem ?? ""), {
+    message: "没有记录订阅失败",
+  });
+  await delay(300);
+  assert.equal(fake.subscribes.length, 1, "建立失败的订阅不应触发立刻重试");
+  assert.equal(getBridgeState().subscribed, false);
+  assert.equal(getBridgeState().phase, "ready", "helper 本身正常时仍应显示就绪");
 });
