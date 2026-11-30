@@ -8,7 +8,7 @@
 - 插件 server 在 `127.0.0.1` 上常驻 TCP listener，每次转发生成一次性 ticket 和 32 字节 ack，和 helper 完成双向认证后原样转发字节
 - 桌面客户端侧的 helper 独立运行，监听 `127.0.0.1`，凭 `ready.json` 里的随机 token 鉴权，按插件给的 target 连接并转发
 - 桌面客户端插件每轮轮询检查该 host 的 host 代理，远程 host 在线而代理未启动时自动拉起，活跃连接换了就换成新连接的 target，每个插件实例第一次见到远程 host 时把当前 target 同步给桌面端；host 被移除、插件随之退出时释放。
-- workspace 面板分成“本机 helper”和“daemon 端”两部分：前者显示 helper 状态、host 代理（含自动启动结论）和启动命令，后者显示 link service、活跃 client、已注册 client 和 daemon 插件发起的 tunnel 审计
+- workspace 面板分成“本机 helper”和“daemon 端”两部分：前者显示 helper 状态、host 代理（含自动启动结论）和带复制按钮的 helper `restart` 命令框，后者显示 link service、活跃 client、已注册 client 和 daemon 插件发起的 tunnel 审计
 
 ## 工作方式
 

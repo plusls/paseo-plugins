@@ -1,5 +1,6 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
+import { copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useSyncExternalStore } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
@@ -19,9 +20,17 @@ import type { HostProxyAutoOutcome } from "./host-proxy";
 const START_HELPER_BASE =
   "https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin";
 
-function startCommand(platform: string | null): string {
-  if (platform === "win32") return `irm ${START_HELPER_BASE}/start-helper.ps1 | iex`;
-  return `curl -fsSL ${START_HELPER_BASE}/start-helper.sh | sh`;
+type PanelTheme = PluginWorkspacePanelProps["theme"];
+
+/**
+ * 命令框里的命令：下载启动脚本，把 restart 作为动作传给它。动作必须留在命令末尾，
+ * 面板说明里“把末尾的 restart 换成 stop”靠的就是这一点。
+ */
+function restartCommand(platform: string | null): string {
+  if (platform === "win32") {
+    return `& ([scriptblock]::Create((irm ${START_HELPER_BASE}/start-helper.ps1))) restart`;
+  }
+  return `curl -fsSL ${START_HELPER_BASE}/start-helper.sh | sh -s restart`;
 }
 
 /** 自动检查结论的文案和强调程度：只有插件自己没法把代理拉起来时才用警告色。 */
@@ -83,6 +92,123 @@ function outcomeLabel(outcome: RecentTunnel["outcome"]): string {
   }
 }
 
+/** 面板和命令框共用的样式；放在组件外让两处各自 useMemo 一次，样式字典只有一份。 */
+function panelStyles(theme: PanelTheme, compact: boolean) {
+  return {
+    screen: {
+      flex: 1,
+      backgroundColor: theme.colors.surface0,
+    },
+    content: {
+      padding: compact ? 16 : 24,
+      gap: compact ? 14 : 18,
+    },
+    group: {
+      gap: compact ? 10 : 14,
+    },
+    section: {
+      gap: 6,
+    },
+    title: {
+      color: theme.colors.foreground,
+      fontSize: 16,
+      fontWeight: "600" as const,
+    },
+    groupTitle: {
+      color: theme.colors.foreground,
+      fontSize: 15,
+      fontWeight: "600" as const,
+    },
+    text: {
+      color: theme.colors.foreground,
+    },
+    muted: {
+      color: theme.colors.foregroundMuted,
+    },
+    danger: {
+      color: theme.colors.statusDanger,
+    },
+    success: {
+      color: theme.colors.statusSuccess,
+    },
+    warning: {
+      color: theme.colors.statusWarning,
+    },
+    card: {
+      backgroundColor: theme.colors.surface1,
+      borderColor: theme.colors.border,
+      borderWidth: 1,
+      borderRadius: 8,
+      padding: 12,
+      gap: 6,
+    },
+    commandBox: {
+      backgroundColor: theme.colors.surface2,
+      borderColor: theme.colors.border,
+      borderWidth: 1,
+      borderRadius: 6,
+      padding: 10,
+      gap: 8,
+    },
+    command: {
+      color: theme.colors.foreground,
+      fontSize: 12,
+    },
+    rowTitle: {
+      color: theme.colors.foreground,
+      fontWeight: "600" as const,
+    },
+    button: {
+      alignSelf: "flex-start" as const,
+      borderColor: theme.colors.border,
+      borderWidth: 1,
+      borderRadius: 6,
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+    },
+  };
+}
+
+/**
+ * 命令框：完整显示一条 helper 命令，旁边的按钮把它复制到运行 Paseo 的这台设备的剪贴板。
+ * 复制被系统拒绝时提示手动复制，命令文本本身保持可选中。
+ */
+function CommandBox({
+  command,
+  theme,
+  compact,
+}: {
+  command: string;
+  theme: PanelTheme;
+  compact: boolean;
+}) {
+  const toast = useToast();
+  const styles = useMemo(() => panelStyles(theme, compact), [theme, compact]);
+  const copy = async (): Promise<void> => {
+    try {
+      await copyText(command);
+      toast.show("已复制命令", { variant: "success" });
+    } catch {
+      toast.error("复制失败，请在框里选中命令后手动复制");
+    }
+  };
+  return (
+    <View style={styles.commandBox}>
+      <Text style={styles.command} selectable>
+        {command}
+      </Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="复制 helper restart 命令"
+        style={styles.button}
+        onPress={() => void copy()}
+      >
+        <Text style={styles.text}>复制命令</Text>
+      </Pressable>
+    </View>
+  );
+}
+
 export function ClientBridgePanel({
   theme,
   layout,
@@ -106,79 +232,7 @@ export function ClientBridgePanel({
     retry: false,
   });
 
-  const styles = useMemo(
-    () => ({
-      screen: {
-        flex: 1,
-        backgroundColor: theme.colors.surface0,
-      },
-      content: {
-        padding: layout.compact ? 16 : 24,
-        gap: layout.compact ? 14 : 18,
-      },
-      group: {
-        gap: layout.compact ? 10 : 14,
-      },
-      section: {
-        gap: 6,
-      },
-      title: {
-        color: theme.colors.foreground,
-        fontSize: 16,
-        fontWeight: "600" as const,
-      },
-      groupTitle: {
-        color: theme.colors.foreground,
-        fontSize: 15,
-        fontWeight: "600" as const,
-      },
-      text: {
-        color: theme.colors.foreground,
-      },
-      muted: {
-        color: theme.colors.foregroundMuted,
-      },
-      danger: {
-        color: theme.colors.statusDanger,
-      },
-      success: {
-        color: theme.colors.statusSuccess,
-      },
-      warning: {
-        color: theme.colors.statusWarning,
-      },
-      card: {
-        backgroundColor: theme.colors.surface1,
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 8,
-        padding: 12,
-        gap: 6,
-      },
-      code: {
-        backgroundColor: theme.colors.surface2,
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 6,
-        padding: 10,
-        color: theme.colors.foreground,
-        fontSize: 12,
-      },
-      rowTitle: {
-        color: theme.colors.foreground,
-        fontWeight: "600" as const,
-      },
-      button: {
-        alignSelf: "flex-start" as const,
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-      },
-    }),
-    [theme, layout.compact],
-  );
+  const styles = useMemo(() => panelStyles(theme, layout.compact), [theme, layout.compact]);
 
   const tone = helperTone(bridge);
   // 优先用 2 秒一次的状态查询；刚自动启动、查询还没刷新时，先用自动检查拿到的端口。
@@ -296,18 +350,16 @@ export function ClientBridgePanel({
           </View>
         </View>
 
-        {bridge.phase !== "ready" && canStartHelper ? (
+        {canStartHelper ? (
           <View style={styles.section}>
-            <Text style={styles.rowTitle}>启动 helper</Text>
+            <Text style={styles.rowTitle}>启动、重启或更新 helper</Text>
             <Text style={styles.muted}>
               {platform === "win32"
-                ? "在桌面客户端所在机器打开 PowerShell 执行；start 在后台运行，关闭窗口不会停止 helper，需要停止时用启动脚本的 stop 动作。"
-                : "在桌面客户端所在机器打开终端执行；start 在前台运行，按 Ctrl+C 停止。"}
+                ? "helper 没有运行或需要更新时，在桌面客户端所在的 Windows 机器上打开 PowerShell 执行下面的命令。restart 先停止正在运行的 helper，再在后台启动并下载最新版 helper，关闭 PowerShell 窗口不会停止 helper；需要停止时把末尾的 restart 换成 stop 再执行一次。"
+                : "helper 没有运行或需要更新时，在桌面客户端所在机器打开终端执行下面的命令。restart 先停止正在运行的 helper，再在前台启动并下载最新版 helper，按 Ctrl+C 停止。"}
               若设置了 PASEO_HOME，helper 和桌面应用必须使用同一个值。
             </Text>
-            <Text style={styles.code} selectable>
-              {startCommand(platform)}
-            </Text>
+            <CommandBox command={restartCommand(platform)} theme={theme} compact={layout.compact} />
           </View>
         ) : null}
       </View>

@@ -224,7 +224,7 @@ host 代理由插件自动启动，读取的是同一 renderer 里的内部状�
 
 - helper 是否就绪、端口、PID、版本、启动时间、`helperId`
 - 该 host 的本地 host 代理状态和 SOCKS5 端口，以及每轮自动检查的结论；代理不可用（没有端口或状态是 `error`）且不是本机直连时，提供“手动初始化：打开一次内置浏览器”作为入口
-- 需要时显示当前平台的 helper 启动命令
+- 带“复制命令”按钮的命令框，内容是当前平台的 helper `restart` 命令，即本 README“启动 helper”一节里对应平台的那条 `restart` 命令。helper 没有运行、版本不匹配或需要更新 helper 时，把它复制到桌面客户端所在机器执行；命令始终显示，helper 已就绪时它就是重启和更新 helper 的入口
 
 daemon 端：
 
