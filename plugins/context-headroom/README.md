@@ -45,7 +45,7 @@ transcript 位于 `~/.claude/projects/<project>/<sessionId>.jsonl`。插件只�
 
 ## 安装
 
-从 GitHub 的 monorepo 子目录安装：
+要求 Paseo 0.17.1 或更高版本。从 GitHub 的 monorepo 子目录安装：
 
 ```bash
 paseo plugin install github:plusls/paseo-plugins:plugins/context-headroom
