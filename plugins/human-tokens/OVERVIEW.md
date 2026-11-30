@@ -31,7 +31,7 @@
 
 ### estimateMs 和 dwellMs
 
-一条消息的总阅读时长按 ASCII 和非 ASCII 字符分别估算，取一个最短时长兜底。总时长再均分给 `BIN_COUNT` 个 bin，得到每个 bin 的 `estimateMs`。
+一条消息的总阅读时长按 ASCII 和非 ASCII 字符分别估算，估算结果低于最短时长时按最短时长计。总时长再均分给 `BIN_COUNT` 个 bin，得到每个 bin 的 `estimateMs`。
 
 `dwellMs` 是某个 bin 在可见且前台时累计到的时间，封顶 `estimateMs`。每次采样只有一个 `dt`，按 `visibleFraction * estimateMs` 的权重分给所有活跃 bin，不是每个 bin 各拿一个完整 `dt`。`BIN_COUNT` 个 bin 同时可见时总阅读时间仍然只等于墙钟时间。
 
@@ -136,7 +136,7 @@ Paseo 没有公开的时间线可见性 API，插件使用 host 实现细节：
 
 - `[data-testid="assistant-message"]`：assistant 消息的 host 节点
 - `[data-testid="agent-chat-scroll"]`：滚动视口
-- `[data-message-id]`：`occurrenceKey` 缺失时的兜底行
+- `[data-message-id]`：`occurrenceKey` 缺失时保底使用的行
 - 正文和 `occurrenceKey` 从 React fiber 的 `AssistantMessage` props 读取，不从 DOM 文本拼，避免把按钮、复制提示等 UI 文本算进去
 - DOM 上的 `__reactFiber$` 指针在 commit 后可能仍指向旧树；读 props 前先通过 `alternate` 和 `FiberRoot.current` 换到当前 fiber
 

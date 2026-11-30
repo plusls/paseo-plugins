@@ -316,7 +316,7 @@ function QuotaRow({ summary, theme, compact, onPress }: QuotaRowProps) {
   const textColor = hovered ? theme.colors.foreground : theme.colors.foregroundMuted;
 
   // SidebarRow 的 label 不能设 numberOfLines，这里自己排版成单行：
-  // 12px 名称 + 剩余百分比 + 细条，交互样式对齐原生侧边栏行
+  // 12px 名称 + 剩余百分比 + 细条，交互样式与原生侧边栏行保持一致
   return (
     <Pressable
       accessible

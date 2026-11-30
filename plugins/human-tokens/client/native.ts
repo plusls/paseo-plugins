@@ -263,7 +263,7 @@ function findViewportRect(marker: FiberNode): NativeRect | null {
   return scrollRect ?? firstRect;
 }
 
-/** marker 缺失时的兜底：往上找包含这一行的最近滚动祖先 */
+/** marker 缺失时的保底做法：往上找包含这一行的最近滚动祖先 */
 function nearestAncestorRect(
   fiber: FiberNode,
   rowRect: NativeRect,

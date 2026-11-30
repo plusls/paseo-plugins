@@ -136,7 +136,7 @@ async function scanFromEnd(filePath: string): Promise<TranscriptUsage | null> {
 
 /**
  * 读取指定 session 最后一条主链 assistant 的 usage。
- * transcript 只是精确对齐 statusline 的辅助来源；读不到时返回 null，
+ * transcript 只是按 statusline 口径精确计算 used 的辅助来源；读不到时返回 null，
  * 由调用方退回 Paseo usage，不影响主流程。
  */
 export async function readLastAssistantUsage(sessionId: string | undefined): Promise<TranscriptUsage | null> {

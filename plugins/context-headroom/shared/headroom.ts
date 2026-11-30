@@ -43,7 +43,7 @@ const claudeSnapshotSchema = z.object({
   usage: usageSchema.extend({ contextWindowMaxTokens: z.number().positive() }),
   // statusline 口径：input_tokens + cache_creation_input_tokens + cache_read_input_tokens
   used: z.number().nonnegative(),
-  // transcript 不可用或与 Paseo usage 未对齐时，used 退化为包含输出的原始值
+  // transcript 不可用或与 Paseo usage 不一致时，used 退化为包含输出的原始值
   includesOutput: z.boolean(),
   threshold: thresholdSchema,
   // 允许为负：超过压缩阈值时保留真实差额

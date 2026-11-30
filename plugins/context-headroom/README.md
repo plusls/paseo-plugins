@@ -1,6 +1,6 @@
 # context-headroom
 
-Paseo 插件：在 composer 显示当前 agent 的上下文余量。数值口径对齐 plusls 的 `~/.claude/statusline-command.sh`，v1 只精确支持 Claude Code provider。
+Paseo 插件：在 composer 显示当前 agent 的上下文余量。数值口径与 plusls 的 `~/.claude/statusline-command.sh` 一致，v1 只精确支持 Claude Code provider。
 
 ## 截图
 

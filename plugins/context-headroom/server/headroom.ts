@@ -38,7 +38,7 @@ function unavailable(
 
 /**
  * 计算一个 agent 的上下文余量快照。
- * Claude provider 精确对齐 ~/.claude/statusline-command.sh；其他 provider 只展示原始窗口。
+ * Claude provider 的 used 与 ~/.claude/statusline-command.sh 精确一致；其他 provider 只展示原始窗口。
  */
 export async function buildSnapshot(agent: PaseoAgent): Promise<HeadroomSnapshot> {
   const base = {
@@ -84,7 +84,7 @@ export async function buildSnapshot(agent: PaseoAgent): Promise<HeadroomSnapshot
   }
 
   // statusline 的 total_input_tokens 是 input-only，Paseo 的 contextWindowUsedTokens 含 output。
-  // 先尝试用 transcript 最后一条主链 assistant 的 usage 精确对齐：
+  // 先尝试用 transcript 最后一条主链 assistant 的 usage 按 statusline 口径精确计算：
   // 它的 input + cache_creation + cache_read + output 应正好等于 contextWindowUsedTokens。
   let used: number | null = null;
   let includesOutput = false;

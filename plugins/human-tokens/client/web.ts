@@ -346,7 +346,7 @@ export function addKeySelect(
   return () => element.removeEventListener("keydown", listener);
 }
 
-/** 只在 web 安装；native 返回 no-op，由输入增量阈值兜底 */
+/** 只在 web 安装；native 返回 no-op，由输入增量阈值保底 */
 export function installPasteListener(): () => void {
   if (Platform.OS !== "web") return () => {};
 
