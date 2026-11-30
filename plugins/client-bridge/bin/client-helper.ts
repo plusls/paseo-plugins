@@ -1,8 +1,8 @@
 // Paseo client helper：在桌面客户端所在机器上运行，把 daemon 的 tunnel 请求
 // 连接到本机的 tcp/pipe/unix 目标（本轮用于 ssh-agent），并管理自己的
 // start/status/stop/restart 生命周期；background 动作供启动脚本拉起脱离控制台的
-// start 子进程。只监听 127.0.0.1，使用 ready.json 里的随机 token 鉴权；
-// 不执行命令，不提供关闭接口。
+// start 子进程。只监听 127.0.0.1，使用 ready.json 里的随机 token 鉴权，并用挑战应答向命令行动作
+// 证明自己持有 token；不执行命令，不提供关闭接口。
 //
 // 本文件用 tsconfig.helper.json 编译成 CommonJS 并改名为 client-helper.cjs。
 // 平台启动脚本只负责下载和运行 client-helper.cjs，不重复这里的逻辑。
@@ -17,7 +17,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 // 与 shared/link.ts 的 HELPER_PROTOCOL_VERSION 保持一致；helper 单独编译，测试会校验两者相等。
-const HELPER_VERSION = 3;
+const HELPER_VERSION = 4;
+// 版本 4 起 /health 支持挑战应答（见 checkHealth）；更早的 helper 写的 ready.json 只能沿用旧判断。
+const PROOF_VERSION = 4;
+const CHALLENGE_HEADER = "x-paseo-helper-challenge";
+const CHALLENGE_BYTES = 16;
+const CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 const BODY_LIMIT = 16 * 1024;
 const TARGET_CONNECT_TIMEOUT_MS = 5_000;
 const DAEMON_CONNECT_TIMEOUT_MS = 5_000;
@@ -607,17 +612,37 @@ interface HelperHealth {
   version: number;
 }
 
+function healthProof(token: string, challenge: string): string {
+  return crypto.createHmac("sha256", Buffer.from(token, "utf8")).update(challenge).digest("base64url");
+}
+
+/** 应答里的 proof 是 helper 用 token 对挑战做的 HMAC；不知道 token 的应答方算不出来。 */
+function proofMatches(ready: HelperReady, challenge: string, proof: unknown): boolean {
+  if (typeof proof !== "string") return false;
+  const expected = Buffer.from(healthProof(ready.token, challenge), "utf8");
+  const provided = Buffer.from(proof, "utf8");
+  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+}
+
+/**
+ * 探测 ready.json 记录的 helper 是否还在应答。请求头里的随机挑战要由 helper 用 token 做 HMAC 回在应答的
+ * proof 里：Bearer token 只证明调用方有 token，证明不了端口上应答的是谁，端口被别的服务复用后，
+ * 不能按它的应答去结束进程或清理 ready.json。
+ * 版本低于 PROOF_VERSION 的旧版 helper 不会回 proof，只能沿用“200 + ok + pid”的判断。
+ */
 function checkHealth(
   ready: HelperReady,
   timeoutMs = HEALTH_TIMEOUT_MS,
 ): Promise<HelperHealth | null> {
+  const requiresProof = ready.version >= PROOF_VERSION;
+  const challenge = crypto.randomBytes(CHALLENGE_BYTES).toString("base64url");
   return new Promise((resolve) => {
     const request = http.get(
       {
         host: "127.0.0.1",
         port: ready.port,
         path: "/health",
-        headers: { Authorization: `Bearer ${ready.token}` },
+        headers: { Authorization: `Bearer ${ready.token}`, [CHALLENGE_HEADER]: challenge },
         timeout: timeoutMs,
       },
       (response) => {
@@ -645,7 +670,8 @@ function checkHealth(
               !isRecord(body) ||
               body.ok !== true ||
               !Number.isInteger(body.pid) ||
-              (body.pid as number) <= 0
+              (body.pid as number) <= 0 ||
+              (requiresProof && !proofMatches(ready, challenge, body.proof))
             ) {
               resolve(null);
               return;
@@ -754,7 +780,7 @@ async function showStatus(paths: HelperPaths): Promise<void> {
   if (!health) {
     console.log(
       alive
-        ? "  /health 无响应。stop 只会清理 ready.json，不会结束进程；请手动结束该进程。"
+        ? "  /health 没有来自 helper 的有效应答。stop 只会清理 ready.json，不会结束进程；请手动结束该进程。"
         : "  ready.json 是残留记录，可以运行 start 或 stop 清理。",
     );
   }
@@ -766,12 +792,12 @@ async function stopHelper(paths: HelperPaths): Promise<void> {
     console.log("[client-helper] stopped：没有 ready.json");
     return;
   }
-  // 只有通过 token 鉴权的 /health 才能证明这个 PID 属于 helper。health 失败时
-  // 不能按 ready.json 里的 PID 发信号，否则 PID 被复用时可能结束无关进程。
+  // 只有 checkHealth 认可的应答才说明 ready.json 记录的 helper 还在监听这个端口；
+  // 否则不能按 ready.json 里的 PID 发信号，否则 PID 被复用时可能结束无关进程。
   const health = await checkHealth(ready);
   if (!health) {
     console.log(
-      `[client-helper] /health 无响应，按残留记录清理 ready.json，不结束进程 ${ready.pid}`,
+      `[client-helper] /health 没有来自 helper 的有效应答，按残留记录清理 ready.json，不结束进程 ${ready.pid}`,
     );
     removeReadyFile(paths.readyFile, ready.pid);
     return;
@@ -1128,12 +1154,20 @@ async function startHelper(paths: HelperPaths): Promise<void> {
 
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${listenPort ?? 0}`);
     if (req.method === "GET" && url.pathname === "/health") {
-      sendJson(
-        res,
-        200,
-        { ok: true, version: HELPER_VERSION, pid: process.pid, helperId, sshAgentTarget },
-        origin,
-      );
+      const payload: Record<string, unknown> = {
+        ok: true,
+        version: HELPER_VERSION,
+        pid: process.pid,
+        helperId,
+        sshAgentTarget,
+      };
+      // 命令行动作（status/stop/start/background）总是带挑战，要拿到 proof 才认可应答；
+      // 渲染进程只读状态，不带挑战，也不需要 proof。
+      const challenge = req.headers[CHALLENGE_HEADER];
+      if (typeof challenge === "string" && CHALLENGE_PATTERN.test(challenge)) {
+        payload.proof = healthProof(token, challenge);
+      }
+      sendJson(res, 200, payload, origin);
       return;
     }
     if (req.method === "POST" && url.pathname === "/tunnel") {

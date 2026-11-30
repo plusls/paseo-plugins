@@ -29,7 +29,8 @@ export function targetLabel(target: ClientTarget): string {
 
 // ready.json 和 /tunnel 共用的协议版本。helper 单独编译，改动时要同步
 // bin/client-helper.ts 的 HELPER_VERSION；helper.test.mjs 会校验两者一致。
-export const HELPER_PROTOCOL_VERSION = 3;
+// 版本 4 起 helper 在 /health 上用挑战应答向命令行动作证明自己持有 token。
+export const HELPER_PROTOCOL_VERSION = 4;
 
 // helper 写入 ready.json 的结构。token 只用于本机 HTTP 鉴权，不进入日志和审计。
 // sshAgentTarget 是 helper 给适配插件提供的发现信息，通用插件不读取也不转发。

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -174,6 +174,21 @@ test("start 写出 ready、目录权限、窄链接和 health 鉴权", { timeout
     helperId: ready.helperId,
     sshAgentTarget: expectedTarget,
   });
+
+  // 命令行动作总会带上随机挑战；helper 要用 token 对它做 HMAC 回在 proof 里，证明自己持有 token。
+  const challenge = randomBytes(16).toString("base64url");
+  const challenged = await httpRequest({
+    port: ready.port,
+    requestPath: "/health",
+    headers: { ...auth, "X-Paseo-Helper-Challenge": challenge },
+  });
+  assert.equal(challenged.status, 200);
+  const challengedBody = JSON.parse(challenged.body.toString("utf8"));
+  assert.equal(
+    challengedBody.proof,
+    createHmac("sha256", ready.token).update(challenge).digest("base64url"),
+  );
+  assert.equal(challengedBody.pid, helper.child.pid);
 
   const unauthorized = await httpRequest({ port: ready.port, requestPath: "/health" });
   assert.equal(unauthorized.status, 401);
@@ -566,6 +581,52 @@ test("stop 能处理没有 helperId 的旧版 ready", { timeout: 30000 }, async 
   await waitFor(() => sleeper.exitCode !== null || sleeper.signalCode !== null, {
     message: "旧版 ready 记录的进程没有被停止",
   });
+});
+
+test("stop 不给无法证明持有 token 的 /health 应答方记录的 PID 发信号", { timeout: 30000 }, async (t) => {
+  if (process.platform === "win32") {
+    t.skip("需要 POSIX 的 sleep 命令");
+    return;
+  }
+  const home = await makeTempHome();
+  const sleeper = spawn("sleep", ["60"], { stdio: "ignore" });
+  // helper 退出后它的端口被别的服务占用：这个 stub 不看 Authorization、也回不出 proof，却报出无关进程的 pid。
+  const squatter = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, version: 4, pid: sleeper.pid }));
+  });
+  await new Promise((resolve, reject) => {
+    squatter.once("error", reject);
+    squatter.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(async () => {
+    sleeper.kill("SIGKILL");
+    await new Promise((resolve) => squatter.close(resolve));
+    await removeDir(home);
+  });
+
+  mkdirSync(path.join(home, "client-helper", "ready"), { recursive: true });
+  writeFileSync(
+    readyPath(home),
+    JSON.stringify({
+      version: HELPER_PROTOCOL_VERSION,
+      port: squatter.address().port,
+      pid: sleeper.pid,
+      token: TOKEN,
+      helperId: HELPER_ID,
+      sshAgentTarget: null,
+      startedAt: new Date().toISOString(),
+    }),
+  );
+
+  const stopped = await runHelperAsync(home, "stop");
+  assert.equal(stopped.status, 0);
+  assert.match(stopped.text, /不结束进程/);
+  assert.equal(existsSync(readyPath(home)), false);
+  // 给 SIGTERM 留出送达和生效的时间，再确认无关进程没有被结束。
+  await delay(300);
+  assert.equal(sleeper.exitCode, null);
+  assert.equal(sleeper.signalCode, null);
 });
 
 test("start 清理 health 失败的残留记录后继续启动", { timeout: 30000 }, async (t) => {
