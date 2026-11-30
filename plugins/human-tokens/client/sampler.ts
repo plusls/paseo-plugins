@@ -36,8 +36,8 @@ import {
 import { localDay, localSlot } from "./time";
 
 /**
- * 采样器是插件级单例：多个 composer item 可能同时挂载，
- * 但时间线只有一份，不能每个 item 各测一遍。
+ * 采样器是插件级单例：时间线只有一份，不能每个挂载点各测一遍。
+ * 挂载宿主和隐藏 View 的用途见 client/driver.tsx。
  */
 
 export interface SamplerDeps {
@@ -74,7 +74,7 @@ export function setIngestSender(
 }
 
 /**
- * composer item 的隐藏 View 只用来拿 native fiber 根。
+ * 侧边栏 footer item 的隐藏 View 只用来拿 native fiber 根。
  * 多个 driver 都挂载时，用第一个还能拿到实例的根即可。
  */
 export function addSamplerRoot(getRoot: () => unknown): () => void {
