@@ -203,7 +203,7 @@ host 还在列表里时，清理函数不释放。插件 reload、停用或卸�
 Paseo 插件本身是可信的。helper 防的是其他 OS 用户、网页和误连：
 
 - HTTP 只监听 `127.0.0.1`，请求必须带 `Authorization: Bearer <token>`，token 用 `timingSafeEqual` 比较
-- `/health` 支持挑战应答：命令行动作（`start`、`status`、`stop`、`background`）在请求头 `x-paseo-helper-challenge` 里带一个随机挑战，应答里的 `proof` 是 helper 用 token 对挑战算出的 HMAC-SHA256，校验通过才算有效应答。不知道 token 的服务算不出 `proof`，`stop` 也就不会按它的应答结束 PID
+- `/health` 支持挑战应答：命令行动作（`start`、`status`、`stop`、`restart`、`background`）在请求头 `x-paseo-helper-challenge` 里带一个随机挑战，应答里的 `proof` 是 helper 用 token 对挑战算出的 HMAC-SHA256，校验通过才算有效应答。不知道 token 的服务算不出 `proof`，`stop` 也就不会按它的应答结束 PID
 - 校验 `Host`，只接受 `127.0.0.1:<port>` 和 `localhost:<port>`
 - `Origin` 只放行 `paseo://app` 和 `http://localhost:*`、`http://127.0.0.1:*`；CORS 只回显放行的 Origin
 - 请求体有大小限制，只提供 `/health` 和 `/tunnel`，没有命令执行、文件读取或关闭接口

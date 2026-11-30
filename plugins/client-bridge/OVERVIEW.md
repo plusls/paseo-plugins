@@ -29,7 +29,7 @@ helper 不随插件自动启动，需要用户执行一键脚本。Windows 上 `
 
 ## 安全边界
 
-helper 只监听 `127.0.0.1`，校验 Bearer token、`Host` 和 `Origin`，只连接插件给的 raw target，不执行命令，不提供关闭接口。命令行动作（`start`、`status`、`stop`、`background`）要求 helper 用 token 对随机挑战给出 HMAC 应答，`stop` 只结束给出有效应答的进程。link service 只接受本机同用户连接，socket 目录拒绝符号链接，同一路径已有实例在监听时后启动的实例不抢占。token 不进入日志、审计事件或面板。同用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service；Windows 上文件权限继承 `<PASEO_HOME>` 的 ACL，helper 不检查也不修正，自定义 `PASEO_HOME` 不能放在其他用户可读的位置。这些都是当前接受的边界；安全模型假定 Paseo 插件可信。细节见 [README](README.md) 的“安全边界”。
+helper 只监听 `127.0.0.1`，校验 Bearer token、`Host` 和 `Origin`，只连接插件给的 raw target，不执行命令，不提供关闭接口。命令行动作（`start`、`status`、`stop`、`restart`、`background`）要求 helper 用 token 对随机挑战给出 HMAC 应答，`stop` 只结束给出有效应答的进程。link service 只接受本机同用户连接，socket 目录拒绝符号链接，同一路径已有实例在监听时后启动的实例不抢占。token 不进入日志、审计事件或面板。同用户的其他进程可以读取 `ready.json` 里的 token，也可以连接 link service；Windows 上文件权限继承 `<PASEO_HOME>` 的 ACL，helper 不检查也不修正，自定义 `PASEO_HOME` 不能放在其他用户可读的位置。这些都是当前接受的边界；安全模型假定 Paseo 插件可信。细节见 [README](README.md) 的“安全边界”。
 
 ## 限制
 

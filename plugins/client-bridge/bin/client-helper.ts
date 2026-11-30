@@ -1186,7 +1186,7 @@ async function startHelper(paths: HelperPaths): Promise<void> {
         helperId,
         sshAgentTarget,
       };
-      // 命令行动作（status/stop/start/background）总是带挑战，要拿到 proof 才认可应答；
+      // 命令行动作（status/stop/start/restart/background）总是带挑战，要拿到 proof 才认可应答；
       // 渲染进程只读状态，不带挑战，也不需要 proof。
       const challenge = req.headers[CHALLENGE_HEADER];
       if (typeof challenge === "string" && CHALLENGE_PATTERN.test(challenge)) {
