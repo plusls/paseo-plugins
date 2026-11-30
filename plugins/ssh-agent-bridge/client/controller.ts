@@ -68,7 +68,9 @@ export function startSshAgentTarget(
             // 旧订阅的关闭回调不能清掉同 key 的新订阅。
             if (!active || subscription !== active) return;
             subscription = null;
-            kick();
+            // 建立失败的订阅也会先回调 onClosed、再让 handle.ready reject；那时由下面的 catch 收尾并等下一轮轮询，
+            // 这里不能再 kick，否则订阅一直被拒绝时每一轮都会立刻重试，成了紧循环。
+            if (active.live) kick();
           },
         },
       );

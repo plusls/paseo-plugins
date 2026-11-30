@@ -4,6 +4,7 @@ import {
   type ClientTarget,
   type SshAgentPlatform,
 } from "../shared/target";
+import { helperResponds } from "./helper-health";
 
 /**
  * 这里访问 Paseo 桌面应用的私有桥，不在公开 SDK 里：
@@ -58,7 +59,10 @@ async function resolvePaseoHome(bridgeHost: PaseoDesktopBridge): Promise<string>
   return home;
 }
 
-/** 读取 helper 写下的 ssh-agent 目标和 helperId；helper 未运行或桌面桥不可用时返回 null。 */
+/**
+ * 读取 helper 写下的 ssh-agent 目标和 helperId；helper 未运行、不再应答 /health 或桌面桥不可用时返回 null。
+ * ready.json 可能是 helper 被强杀后留下的，所以读成之后还要确认 helper 真的在应答，见 helper-health.ts。
+ */
 export async function readSshAgentTarget(): Promise<{
   helperId: string;
   target: ClientTarget | null;
@@ -74,6 +78,7 @@ export async function readSshAgentTarget(): Promise<{
     const raw: unknown = JSON.parse(decodeBase64Utf8(base64));
     const parsed = helperSshAgentReadySchema.safeParse(raw);
     if (!parsed.success) return null;
+    if (!(await helperResponds(parsed.data))) return null;
     return { helperId: parsed.data.helperId, target: parsed.data.sshAgentTarget };
   } catch {
     // 文件不存在代表 helper 没启动，是正常状态；其他失败也只会让适配器回退到本机 agent。

@@ -28,6 +28,34 @@ function createFakeClient() {
   return { context, subscribes };
 }
 
+/** daemon 一直拒绝订阅：按 Paseo 的实际顺序，先让 handle.ready reject，再同步回调 onClosed。 */
+function createRejectingClient() {
+  const subscribes = [];
+  const context = {
+    subscribe(_contract, input, _onEvent, options) {
+      const record = { input, options, released: false };
+      let rejectReady;
+      const ready = new Promise((_resolve, reject) => {
+        rejectReady = reject;
+      });
+      record.handle = {
+        ready,
+        release: async () => {
+          record.released = true;
+        },
+      };
+      subscribes.push(record);
+      Promise.resolve().then(() => {
+        const error = new Error("daemon 拒绝了订阅");
+        rejectReady(error);
+        options.onClosed({ error });
+      });
+      return record.handle;
+    },
+  };
+  return { context, subscribes };
+}
+
 function createEnv(overrides = {}) {
   const settings = {
     desktop: true,
@@ -174,4 +202,17 @@ test("旧订阅的关闭回调不清掉新订阅", { timeout: 15000 }, async (t)
   first.options.onClosed({ error: new Error("旧订阅关闭") });
   await delay(100);
   assert.equal(second.released, false);
+});
+
+test("订阅被拒绝时等下一轮轮询再试，不会立刻重连", { timeout: 15000 }, async (t) => {
+  const fake = createRejectingClient();
+  const { env } = createEnv({ pollMs: 200 });
+  const stop = startSshAgentTarget(fake.context, env);
+  t.after(stop);
+
+  await waitFor(() => fake.subscribes.length === 1, { message: "没有尝试订阅" });
+  await delay(80);
+  assert.equal(fake.subscribes.length, 1, "建立失败的订阅不应触发立刻重试");
+  // 下一轮轮询仍会重试，直到订阅成功。
+  await waitFor(() => fake.subscribes.length === 2, { message: "下一轮轮询没有重试订阅" });
 });

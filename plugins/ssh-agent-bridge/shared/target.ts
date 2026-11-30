@@ -38,11 +38,15 @@ export function parseSshAgentPath(path: string, platform: SshAgentPlatform | nul
   return { kind: "unix", path };
 }
 
-// helper 的 ready.json 由 client-bridge 的 helper 写入；适配器读取 ssh-agent 目标和
-// helperId。helperId 与 client-bridge 订阅使用的 clientId 相同，server 用它把
-// 目标上报方和 tunnel 执行方绑定到同一个 helper。
+// helper 的 ready.json 由 client-bridge 的 helper 写入。适配器读取 ssh-agent 目标和 helperId，
+// 并用 port、pid、token 向 /health 确认 helper 还在应答（见 client/helper-health.ts）。
+// helperId 与 client-bridge 订阅使用的 clientId 相同，server 用它把目标上报方和 tunnel 执行方绑定到同一个 helper。
+// token 只在内存里用于这次健康检查，不进入状态、日志和面板。
 export const helperSshAgentReadySchema = z.object({
   version: z.number().int().positive(),
+  port: z.number().int().min(1).max(65535),
+  pid: z.number().int().positive(),
+  token: z.string().min(32),
   helperId: z.string().min(16).max(64),
   sshAgentTarget: clientTargetSchema.nullable(),
 });

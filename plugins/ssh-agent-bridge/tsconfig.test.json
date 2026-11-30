@@ -22,6 +22,7 @@
     "server/local-socket.ts",
     "server/paseo-home.ts",
     "server/target.ts",
-    "client/controller.ts"
+    "client/controller.ts",
+    "client/helper-health.ts"
   ]
 }
