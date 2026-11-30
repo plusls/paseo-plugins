@@ -9,6 +9,7 @@ import {
   readFileSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
   realpathSync,
 } from "node:fs";
@@ -500,6 +501,40 @@ test("start 清理已经退出的启动锁并写出 ready", { timeout: 30000 }, 
 
   const ready = await waitForReady(home);
   assert.match(ready.helperId, /^[A-Za-z0-9_-]{22}$/);
+  assert.equal(existsSync(lockFile), false, "写出 ready 后必须释放启动锁");
+});
+
+test("start 遇到还没写入 pid 的启动锁时拒绝启动", { timeout: 15000 }, async (t) => {
+  const home = await makeTempHome();
+  t.after(() => removeDir(home));
+  const lockFile = path.join(home, "client-helper", "ready", "start.lock");
+  mkdirSync(path.dirname(lockFile), { recursive: true });
+  // 启动锁先建空文件再写 pid；另一个正在启动的进程恰好停在这两步之间，它的锁刚建好。
+  writeFileSync(lockFile, "");
+
+  const result = runHelper(home, "start");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /正在启动/);
+  assert.equal(existsSync(lockFile), true, "不能删除另一个进程正在创建的锁");
+});
+
+test("start 清理超过等待时间仍没有 pid 的启动锁并写出 ready", { timeout: 30000 }, async (t) => {
+  const home = await makeTempHome();
+  const lockFile = path.join(home, "client-helper", "ready", "start.lock");
+  mkdirSync(path.dirname(lockFile), { recursive: true });
+  writeFileSync(lockFile, "");
+  // 写 pid 之前就崩溃的进程留下的锁：文件已经存在很久了。
+  const longAgo = new Date(Date.now() - 60_000);
+  utimesSync(lockFile, longAgo, longAgo);
+
+  const helper = startHelperProcess(home);
+  t.after(async () => {
+    helper.child.kill("SIGKILL");
+    runHelper(home, "stop");
+    await removeDir(home);
+  });
+
+  await waitForReady(home);
   assert.equal(existsSync(lockFile), false, "写出 ready 后必须释放启动锁");
 });
 

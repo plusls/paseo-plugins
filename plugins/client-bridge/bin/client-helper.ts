@@ -23,6 +23,8 @@ const PROOF_VERSION = 4;
 const CHALLENGE_HEADER = "x-paseo-helper-challenge";
 const CHALLENGE_BYTES = 16;
 const CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+// 启动锁从创建到写入 pid 只隔一次写入；读不出 pid 的锁超过这个时间就当残留锁清理。
+const LOCK_INIT_GRACE_MS = 5_000;
 const BODY_LIMIT = 16 * 1024;
 const TARGET_CONNECT_TIMEOUT_MS = 5_000;
 const DAEMON_CONNECT_TIMEOUT_MS = 5_000;
@@ -216,6 +218,20 @@ function releaseStartLock(file: string): void {
 }
 
 /**
+ * tryCreateStartLock 先建空文件再写 pid。读不出 pid 的锁只可能是另一个进程正在这两步之间，
+ * 或者它在写 pid 前就异常退出了；刚改过的按前者处理，超过 LOCK_INIT_GRACE_MS 的按残留锁清理。
+ * 没有这一层时，两个同时启动的进程都可能把对方刚建好的空锁当成残留锁删掉，然后各起一个 helper。
+ */
+function isLockBeingCreated(file: string): boolean {
+  try {
+    return Date.now() - fs.statSync(file).mtimeMs < LOCK_INIT_GRACE_MS;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/**
  * 启动锁只覆盖“检查旧实例到写出 ready”这段窗口。正常运行时锁已经释放，
  * 所以后启动的进程仍会通过 /health 得到 already running，而不是被锁挡住。
  */
@@ -226,6 +242,9 @@ function acquireStartLock(paths: HelperPaths): () => void {
     const pid = readLockPid(file);
     if (pid !== null && pid !== process.pid && isProcessAlive(pid)) {
       throw new Error(`另一个 client-helper 正在启动（pid ${pid}），请稍后再试`);
+    }
+    if (pid === null && isLockBeingCreated(file)) {
+      throw new Error("另一个 client-helper 正在启动（锁文件还没有写入 pid），请稍后再试");
     }
     try {
       fs.unlinkSync(file);
