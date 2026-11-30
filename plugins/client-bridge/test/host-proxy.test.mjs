@@ -384,7 +384,7 @@ test("远程 host 在线且代理未启动时自动启动", async () => {
   const serverId = "srv_auto_start";
   const desktop = createDesktop(serverId);
 
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "ready",
     socksPort: 41234,
   });
@@ -392,21 +392,34 @@ test("远程 host 在线且代理未启动时自动启动", async () => {
   assert.deepEqual(desktop.calls.ensure, [{ serverId, target: relayTarget(serverId) }]);
 });
 
-test("代理已在运行时只查询状态，不重复启动", async () => {
-  const serverId = "srv_already_running";
+test("代理已在运行时本实例只在第一轮 ensure 一次，之后只查询状态", async () => {
+  // 条目可能是上一个插件实例（reload、停用后重新启用）留下的，里面的 target 不一定还是现在选中的连接；
+  // 所以每个实例第一次见到这个 host 时都要把自己的 target 交给主进程一次，之后的轮次不再重复。
   for (const status of ["ready", "reconnecting", "connecting"]) {
+    const serverId = `srv_already_running_${status}`;
+    // ensure 返回时主进程已经把条目的 target 换成新的，状态是 ready。
     const desktop = createDesktop(serverId, {
       browser: {
         getHostProxyStatus: async () => proxySnapshot(serverId, { status }),
-        ensureHostProxy: ensureMustNotRun(status),
+        ensureHostProxy: async () => proxySnapshot(serverId),
       },
     });
     assert.deepEqual(
-      await maintainHostProxy(serverId, desktop.runtime),
+      await maintainHostProxy(serverId, { runtime: desktop.runtime }),
       { state: "ready", socksPort: 41234 },
       `${status} 且有端口时应直接复用`,
     );
-    assert.equal(desktop.calls.ensure.length, 0);
+    assert.deepEqual(
+      desktop.calls.ensure,
+      [{ serverId, target: relayTarget(serverId) }],
+      `${status} 时第一轮只同步 target，不强制重连`,
+    );
+
+    assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
+      state: "ready",
+      socksPort: 41234,
+    });
+    assert.equal(desktop.calls.ensure.length, 1, `${status} 且 target 没变时不应重复 ensure`);
   }
 });
 
@@ -425,19 +438,19 @@ test("状态为 error 时重新 ensure，恢复后回到 ready", async () => {
     },
   });
 
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "error",
     message: "relay 不可达",
   });
   relayReachable = true;
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "ready",
     socksPort: 41234,
   });
   assert.equal(desktop.calls.ensure.length, 2);
 
   // 恢复之后只查状态，不再 ensure。
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "ready",
     socksPort: 41234,
   });
@@ -464,12 +477,12 @@ test("host 恢复上线、tunnel 已断开时那一轮带 forceReconnect 重建�
   });
   Object.assign(desktop.snapshot, offlineSnapshotFields());
 
-  assert.equal((await maintainHostProxy(serverId, desktop.runtime)).state, "waiting");
+  assert.equal((await maintainHostProxy(serverId, { runtime: desktop.runtime })).state, "waiting");
   assert.equal(desktop.calls.status, 0, "host 离线时连状态都不用查");
   assert.equal(desktop.calls.ensure.length, 0, "host 离线时不应启动");
 
   Object.assign(desktop.snapshot, onlineSnapshot(serverId));
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "ready",
     socksPort: 41234,
   });
@@ -477,32 +490,64 @@ test("host 恢复上线、tunnel 已断开时那一轮带 forceReconnect 重建�
     { serverId, target: relayTarget(serverId), forceReconnect: true },
   ]);
 
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "ready",
     socksPort: 41234,
   });
   assert.equal(desktop.calls.ensure.length, 1, "恢复之后不应每轮都 forceReconnect");
 });
 
-test("host 恢复上线时 tunnel 已经是 ready（Paseo 的浏览器桥刚强制重连过）就不再强制重连", async () => {
+test("host 恢复上线时 tunnel 已经是 ready（Paseo 的浏览器桥刚强制重连过）就不再 ensure", async () => {
   const serverId = "srv_recover_tracked";
   // 这个 host 打开过内置浏览器，Paseo 自己的恢复逻辑在 host 上线的瞬间已经 forceReconnect 过一次；
   // 5 秒一次的轮询晚到的这一轮如果再来一次，会把刚建好的 tunnel 和上面的流再断一次。
+  let tunnelStatus = null;
   const desktop = createDesktop(serverId, {
     browser: {
-      getHostProxyStatus: async () => proxySnapshot(serverId),
-      ensureHostProxy: ensureMustNotRun("tunnel 已就绪"),
+      getHostProxyStatus: async () =>
+        tunnelStatus === null ? null : proxySnapshot(serverId, { status: tunnelStatus }),
+      ensureHostProxy: async () => {
+        tunnelStatus = "ready";
+        return proxySnapshot(serverId);
+      },
     },
   });
+  assert.equal((await maintainHostProxy(serverId, { runtime: desktop.runtime })).state, "ready");
   Object.assign(desktop.snapshot, offlineSnapshotFields());
-  assert.equal((await maintainHostProxy(serverId, desktop.runtime)).state, "waiting");
+  assert.equal((await maintainHostProxy(serverId, { runtime: desktop.runtime })).state, "waiting");
 
+  tunnelStatus = "ready";
   Object.assign(desktop.snapshot, onlineSnapshot(serverId));
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "ready",
     socksPort: 41234,
   });
-  assert.equal(desktop.calls.status, 1, "恢复后仍要查一次状态");
+  assert.equal(desktop.calls.status, 2, "恢复后仍要查一次状态");
+  assert.equal(desktop.calls.ensure.length, 1, "tunnel 已经是 ready 时恢复上线不应再 ensure");
+});
+
+test("插件实例的第一个远程轮次赶上恢复上线且 tunnel 已经是 ready 时，只同步 target，不强制重连", async () => {
+  const serverId = "srv_first_round_on_recovery";
+  // 实例在 host 离线期间加载，第一次看到它在线时 Paseo 已经强制重连过 tunnel；这一轮要补上 target 同步，
+  // 但不能带 forceReconnect，否则会把刚建好的 tunnel 再断一次。
+  const desktop = createDesktop(serverId, {
+    browser: {
+      getHostProxyStatus: async () => proxySnapshot(serverId),
+      ensureHostProxy: async () => proxySnapshot(serverId),
+    },
+  });
+  Object.assign(desktop.snapshot, offlineSnapshotFields());
+  assert.equal((await maintainHostProxy(serverId, { runtime: desktop.runtime })).state, "waiting");
+
+  Object.assign(desktop.snapshot, onlineSnapshot(serverId));
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.deepEqual(desktop.calls.ensure, [{ serverId, target: relayTarget(serverId) }]);
+
+  await maintainHostProxy(serverId, { runtime: desktop.runtime });
+  assert.equal(desktop.calls.ensure.length, 1, "同步过之后不应每轮都 ensure");
 });
 
 test("活跃连接切换后把新 target 交给主进程，即使两次轮询看到的都是 online", async () => {
@@ -520,13 +565,13 @@ test("活跃连接切换后把新 target 交给主进程，即使两次轮询看
     },
   });
 
-  await maintainHostProxy(serverId, desktop.runtime);
+  await maintainHostProxy(serverId, { runtime: desktop.runtime });
   assert.deepEqual(entryTarget, relayTarget(serverId));
   assert.equal(desktop.calls.ensure.length, 1);
 
   // Paseo 切连接时会短暂经过 connecting，5 秒一次的轮询可以直接看到切换前后的 online。
   switchToBackup(desktop.snapshot);
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "ready",
     socksPort: 41234,
   });
@@ -534,7 +579,7 @@ test("活跃连接切换后把新 target 交给主进程，即使两次轮询看
   assert.deepEqual(entryTarget, backupTarget(serverId));
 
   // target 没再变时回到只查状态。
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "ready",
     socksPort: 41234,
   });
@@ -545,12 +590,12 @@ test("轮询看到切换过程中的 connecting 时，上线后用新 target ens
   const serverId = "srv_switch_seen_connecting";
   const desktop = createDesktop(serverId, { host: twoRelayHost(serverId) });
 
-  await maintainHostProxy(serverId, desktop.runtime);
+  await maintainHostProxy(serverId, { runtime: desktop.runtime });
   switchToBackup(desktop.snapshot, { online: false });
-  assert.equal((await maintainHostProxy(serverId, desktop.runtime)).state, "waiting");
+  assert.equal((await maintainHostProxy(serverId, { runtime: desktop.runtime })).state, "waiting");
 
   desktop.snapshot.connectionStatus = "online";
-  await maintainHostProxy(serverId, desktop.runtime);
+  await maintainHostProxy(serverId, { runtime: desktop.runtime });
   assert.deepEqual(desktop.calls.ensure, [
     { serverId, target: relayTarget(serverId) },
     { serverId, target: backupTarget(serverId), forceReconnect: true },
@@ -559,31 +604,101 @@ test("轮询看到切换过程中的 connecting 时，上线后用新 target ens
 
 test("切到本机直连再切回同一个远程连接时不算 target 变化", async () => {
   const serverId = "srv_switch_local_back";
+  const snapshot = onlineSnapshot(serverId);
   const desktop = createDesktop(serverId, {
-    snapshot: onlineSnapshot(serverId, { connectionStatus: "connecting" }),
-    browser: {
-      getHostProxyStatus: async () => proxySnapshot(serverId),
-      ensureHostProxy: ensureMustNotRun("target 没变且 tunnel 就绪"),
-    },
+    snapshot,
+    browser: { getHostProxyStatus: async () => proxySnapshot(serverId) },
   });
-  // 远程连接还在，只是还没连上：这一轮记下 target。
-  assert.equal((await maintainHostProxy(serverId, desktop.runtime)).state, "waiting");
+  // 第一轮：条目已就绪，仍要把这个实例的 target 交给主进程一次。
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.equal(desktop.calls.ensure.length, 1);
+
+  // 远程连接还在，只是还没连上：这一轮记下 target，等待。
+  snapshot.connectionStatus = "connecting";
+  assert.equal((await maintainHostProxy(serverId, { runtime: desktop.runtime })).state, "waiting");
 
   // 用户切到本机连接：不需要代理。
-  Object.assign(desktop.snapshot, {
+  Object.assign(snapshot, {
     activeConnection: { type: "directSocket", endpoint: "/tmp/daemon.sock", display: "socket" },
     activeConnectionId: "conn-sock",
     connectionStatus: "online",
   });
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), { state: "not-needed" });
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
+    state: "not-needed",
+  });
 
   // 又切回原来的远程连接：代理还在、target 相同，只查状态。
-  Object.assign(desktop.snapshot, onlineSnapshot(serverId));
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), {
+  Object.assign(snapshot, onlineSnapshot(serverId));
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
     state: "ready",
     socksPort: 41234,
   });
-  assert.equal(desktop.calls.status, 1);
+  assert.equal(desktop.calls.ensure.length, 1, "target 没变时不应重新 ensure");
+  assert.equal(desktop.calls.status, 2, "只有两个就绪的远程轮次查状态");
+});
+
+test("host 离线期间换了活跃连接：恢复上线且 tunnel 已就绪时只把新 target 交给主进程，不强制重连", async () => {
+  const serverId = "srv_recover_switched";
+  let entryTarget = null;
+  const desktop = createDesktop(serverId, {
+    host: twoRelayHost(serverId),
+    browser: {
+      getHostProxyStatus: async () => (entryTarget === null ? null : proxySnapshot(serverId)),
+      ensureHostProxy: async (input) => {
+        entryTarget = input.target;
+        return proxySnapshot(serverId);
+      },
+    },
+  });
+  await maintainHostProxy(serverId, { runtime: desktop.runtime });
+  assert.deepEqual(entryTarget, relayTarget(serverId));
+
+  // 离线期间远程连接还在，轮询记下的 target 仍是切走前的那一条。
+  Object.assign(desktop.snapshot, offlineSnapshotFields());
+  assert.equal((await maintainHostProxy(serverId, { runtime: desktop.runtime })).state, "waiting");
+  Object.assign(desktop.snapshot, onlineSnapshot(serverId));
+  switchToBackup(desktop.snapshot);
+
+  // 恢复上线时 tunnel 已经是 ready：主进程发现 target 不同会自己换线路，这里不带 forceReconnect。
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), {
+    state: "ready",
+    socksPort: 41234,
+  });
+  assert.deepEqual(desktop.calls.ensure.slice(1), [{ serverId, target: backupTarget(serverId) }]);
+});
+
+test("停掉之后才等到状态查询结果的检查在 ensure 之前放弃", async () => {
+  const serverId = "srv_abort_before_ensure";
+  const abort = new AbortController();
+  let finishStatus;
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const desktop = createDesktop(serverId, {
+    browser: {
+      // 状态查询迟迟不返回，退出清理先跑完了；查询期间插件实例被停掉。
+      getHostProxyStatus: () => {
+        markStarted();
+        return new Promise((resolve) => {
+          finishStatus = resolve;
+        });
+      },
+      ensureHostProxy: ensureMustNotRun("插件实例已经停止"),
+    },
+  });
+  const pending = maintainHostProxy(serverId, { runtime: desktop.runtime, signal: abort.signal });
+  await started;
+  abort.abort();
+  finishStatus(null);
+
+  const outcome = await pending;
+  assert.equal(outcome.state, "waiting");
+  assert.match(outcome.message, /已经停止/);
+  assert.equal(desktop.calls.ensure.length, 0, "退出清理释放代理之后不能再 ensure");
 });
 
 test("本机 host 不启动 host 代理", async () => {
@@ -600,7 +715,7 @@ test("本机 host 不启动 host 代理", async () => {
     }),
   });
 
-  assert.deepEqual(await maintainHostProxy(serverId, desktop.runtime), { state: "not-needed" });
+  assert.deepEqual(await maintainHostProxy(serverId, { runtime: desktop.runtime }), { state: "not-needed" });
   assert.equal(desktop.calls.status, 0);
   assert.equal(desktop.calls.ensure.length, 0);
   assert.equal(desktop.calls.release.length, 0);
@@ -610,7 +725,7 @@ test("桌面端还没有这个 host 时等待，不启动也不释放", async ()
   const serverId = "srv_missing_host";
   const desktop = createDesktop(serverId, { host: null });
 
-  const outcome = await maintainHostProxy(serverId, desktop.runtime);
+  const outcome = await maintainHostProxy(serverId, { runtime: desktop.runtime });
   assert.equal(outcome.state, "waiting");
   assert.match(outcome.message, /还没有这个 host/);
   assert.equal(desktop.calls.status, 0);
@@ -626,7 +741,7 @@ test("桌面端不提供 host 代理接口或 host runtime store 时返回 unsup
   for (const [index, item] of cases.entries()) {
     const serverId = `srv_no_endpoint_${index}`;
     const desktop = createDesktop(serverId, item.options);
-    const outcome = await maintainHostProxy(serverId, desktop.runtime);
+    const outcome = await maintainHostProxy(serverId, { runtime: desktop.runtime });
     assert.equal(outcome.state, "unsupported", item.name);
     assert.match(outcome.message, item.expect, item.name);
     assert.deepEqual(desktop.calls, { status: 0, ensure: [], release: [] }, item.name);
@@ -677,7 +792,7 @@ test("host runtime store 读不出来或结构不符时返回 unsupported", asyn
     // 每个用例用独立的 serverId，避免上一轮的观察记录影响判定。
     const serverId = `srv_broken_${index}`;
     const desktop = createDesktop(serverId, item.options(serverId));
-    const outcome = await maintainHostProxy(serverId, desktop.runtime);
+    const outcome = await maintainHostProxy(serverId, { runtime: desktop.runtime });
     assert.equal(outcome.state, "unsupported", item.name);
     assert.match(outcome.message, item.expect, item.name);
     assert.equal(desktop.calls.ensure.length, 0, item.name);
@@ -705,7 +820,7 @@ test("ensure 返回异常或抛错时报告 error", async () => {
   for (const [index, item] of cases.entries()) {
     const serverId = `srv_bad_reply_${index}`;
     const desktop = createDesktop(serverId, { browser: { ensureHostProxy: item.ensureHostProxy } });
-    const outcome = await maintainHostProxy(serverId, desktop.runtime);
+    const outcome = await maintainHostProxy(serverId, { runtime: desktop.runtime });
     assert.equal(outcome.state, "error", item.name);
     assert.match(outcome.message, item.expect, item.name);
     assert.equal(desktop.calls.ensure.length, 1, item.name);

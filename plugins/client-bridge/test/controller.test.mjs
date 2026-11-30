@@ -95,6 +95,7 @@ function createEnv(overrides = {}) {
   };
   const activity = [];
   const maintainCalls = [];
+  const maintainOptions = [];
   const env = {
     desktopAvailable: () => settings.desktop,
     platform: () => settings.platform,
@@ -108,9 +109,10 @@ function createEnv(overrides = {}) {
         if (index >= 0) activity.splice(index, 1);
       };
     },
-    maintainHostProxy: async () => {
+    maintainHostProxy: async (options) => {
       maintainCalls.push(Date.now());
-      return await settings.maintainHostProxy();
+      maintainOptions.push(options);
+      return await settings.maintainHostProxy(options);
     },
     fetch: async (input, init) => {
       const url = String(input);
@@ -120,7 +122,7 @@ function createEnv(overrides = {}) {
       return settings.tunnel ? settings.tunnel(init) : jsonResponse({ ok: true });
     },
   };
-  return { env, settings, activity, maintainCalls };
+  return { env, settings, activity, maintainCalls, maintainOptions };
 }
 
 test("helper 健康时注册订阅，停止时释放", { timeout: 15000 }, async (t) => {
@@ -425,7 +427,7 @@ test("host 代理检查很慢时不拖住 helper 的健康检查和订阅", { ti
 test("插件停止后才返回的 host 代理检查结果不写入状态", { timeout: 15000 }, async (t) => {
   const fake = createFakeClient();
   let finishCheck;
-  const { env } = createEnv({
+  const { env, maintainOptions } = createEnv({
     ready: null,
     maintainHostProxy: () =>
       new Promise((resolve) => {
@@ -439,8 +441,12 @@ test("插件停止后才返回的 host 代理检查结果不写入状态", { tim
   });
   await waitFor(() => finishCheck !== undefined, { message: "没有开始 host 代理检查" });
   const before = getBridgeState();
+  const { signal } = maintainOptions[0];
+  assert.equal(signal.aborted, false);
 
   stop();
+  // 退出清理紧接着会释放 host 代理；还在跑的检查要看到这个信号，放弃 ensure，否则会把代理重新建出来。
+  assert.equal(signal.aborted, true, "停止时要通知还在跑的检查");
   finishCheck({ state: "ready", socksPort: 41234 });
   await delay(50);
   assert.equal(getBridgeState(), before, "停止后的迟到结果不应改动共享状态");

@@ -39,12 +39,12 @@ export default function contribute(client: PluginClientContext) {
       return serverId ? readHostProxyInfo(serverId) : null;
     },
     subscribeActivity: subscribeUserActivity,
-    maintainHostProxy: async () => {
+    maintainHostProxy: async ({ signal }) => {
       const serverId = await readServerId();
       if (!serverId) {
         return { state: "waiting", message: "暂时拿不到 daemon 的 serverId，下一轮重试" };
       }
-      return await maintainDesktopHostProxy(serverId);
+      return await maintainDesktopHostProxy(serverId, { signal });
     },
     fetch: (input, init) => fetch(input, init),
   });

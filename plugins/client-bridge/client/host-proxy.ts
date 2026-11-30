@@ -288,10 +288,23 @@ const desktopRuntime: HostProxyRuntime = {
     ),
 };
 
-/** 上一轮对这个 host 的观察。targetKey 是最近一次远程判定拼出的 target 的序列化，还没见过远程 target 时为 null。 */
+/** maintainHostProxy 的可选项。生产代码不传时读 globalThis，测试注入替身。 */
+export interface HostProxyCheckOptions {
+  runtime?: HostProxyRuntime;
+  /**
+   * 插件实例停掉时触发。等到状态查询返回、正要调用 ensureHostProxy 的检查看到它就放弃：
+   * host 可能已被移除，退出清理刚释放了它的代理，这时再 ensure 会重建一个没人释放的条目。
+   */
+  signal?: AbortSignal;
+}
+
+/** 上一轮对这个 host 的观察。 */
 interface HostProxyObservation {
   connectionStatus: string;
+  /** 最近一次远程判定拼出的 target 的序列化，还没见过远程 target 时为 null。 */
   targetKey: string | null;
+  /** 本插件实例是否已经成功调用过 ensureHostProxy，也就是桌面端条目里的 target 是否来自本实例。 */
+  synced: boolean;
 }
 
 // previous 为 undefined 表示这个插件实例还没见过这个 host。
@@ -299,12 +312,13 @@ const observationsByServerId = new Map<string, HostProxyObservation>();
 
 /**
  * 每轮轮询调用一次：host 在线且是远程 host 时，保证桌面端已经为它启动 host 代理，并跟上连接和 target 的变化；从不抛错。
- * 代理已就绪且 target 没变时只读一次状态，不会重复启动。
+ * 代理已就绪且 target 没变时只读一次状态，不会重复启动；本实例第一次见到这个 host 时例外，原因见下方 needsFirstSync。
  */
 export async function maintainHostProxy(
   serverId: string,
-  runtime: HostProxyRuntime = desktopRuntime,
+  options: HostProxyCheckOptions = {},
 ): Promise<HostProxyAutoOutcome> {
+  const runtime = options.runtime ?? desktopRuntime;
   const bridge = runtime.readBridge();
   if (!bridge) return { state: "unsupported", message: "当前桌面端不提供 host 代理接口" };
   const store = runtime.readStore();
@@ -349,11 +363,13 @@ export async function maintainHostProxy(
   // target 的字段顺序由 extractHostProxyTarget 固定，序列化后可以直接比较。
   const targetKey = routing.kind === "remote" ? JSON.stringify(routing.target) : null;
   const previous = observationsByServerId.get(serverId);
+  const synced = previous?.synced ?? false;
   // 不是远程 host 的轮次沿用它之前记下的 target：host 离线再上线、或在本机和远程之间切换后又回到同一个远程连接时，
   // 不算 target 变化。
   observationsByServerId.set(serverId, {
     connectionStatus,
     targetKey: targetKey ?? previous?.targetKey ?? null,
+    synced,
   });
   const recovered = previous !== undefined && previous.connectionStatus !== "online";
   // 轮询会漏掉两次观察之间短暂的 connecting，所以 target 的变化单独按上一次的远程 target 比较，不依赖观察到状态翻转。
@@ -388,19 +404,32 @@ export async function maintainHostProxy(
     //   再强制一次会把刚恢复的 tunnel 和上面的流再断一次。真正的半开 tunnel 由 mux 心跳超时后关闭并转为
     //   reconnecting，下次使用时按需重连
     const needsRecoveryReconnect = recovered && currentStatus !== "ready";
+    // 本实例还没向桌面端交过 target 时也要 ensure 一次：条目可能是上一个插件实例（reload、停用后重新启用）
+    // 留下的，里面的 target 不一定还是现在选中的连接。这次不带 forceReconnect，target 没变时主进程什么都不动。
+    const needsFirstSync = !synced;
     if (
       currentPort !== null &&
       currentStatus !== "error" &&
       !targetChanged &&
-      !needsRecoveryReconnect
+      !needsRecoveryReconnect &&
+      !needsFirstSync
     ) {
       return { state: "ready", socksPort: currentPort };
+    }
+    // 读状态可能等了很久；这期间插件实例被停掉时放弃本轮，不再重建退出清理已经释放的代理。
+    if (options.signal?.aborted) {
+      return { state: "waiting", message: "插件实例已经停止，放弃本轮检查" };
     }
     const next = await bridge.ensureHostProxy({
       serverId,
       target: routing.target,
-      ...(recovered ? { forceReconnect: true } : {}),
+      // 只在恢复上线且 tunnel 不在 ready 时强制重连；只是 target 变了时交给主进程按 target 差异换线路，
+      // 已经 ready 的 tunnel 和上面的流都不会断。
+      ...(needsRecoveryReconnect ? { forceReconnect: true } : {}),
     });
+    // ensure 已经返回，桌面端条目里的 target 就是这份观察记录的 target。
+    const observation = observationsByServerId.get(serverId);
+    if (observation) observation.synced = true;
     const nextPort = readSocksPort(next);
     if (nextPort !== null && isRecord(next) && next.status === "ready") {
       return { state: "ready", socksPort: nextPort };

@@ -36,8 +36,9 @@ export interface ClientBridgeEnvironment {
   /**
    * 检查桌面端的 host 代理（桌面端为远程 host 维护的本机 SOCKS5），未启动且 host 在线时拉起。
    * 每轮轮询调用一次，见 client/host-proxy.ts；helper 是否就绪都要调用。实现不抛错，失败记成 error 结论。
+   * signal 在插件实例停掉时触发，已经开始的检查据此放弃，不再重建退出清理随后释放的代理。
    */
-  maintainHostProxy(): Promise<HostProxyAutoOutcome>;
+  maintainHostProxy(options: { signal: AbortSignal }): Promise<HostProxyAutoOutcome>;
   fetch: typeof globalThis.fetch;
 }
 
@@ -367,10 +368,14 @@ export function startClientBridge(
    * 各有超时），串行等待会把 helper 的健康检查和订阅一起拖慢。同一时间只跑一个，上一轮没跑完就跳过本轮。
    */
   let hostProxyCheckRunning = false;
+  let hostProxyAbort: AbortController | null = null;
   async function refreshHostProxy(): Promise<void> {
     hostProxyCheckRunning = true;
-    const hostProxy = await env.maintainHostProxy();
+    const abort = new AbortController();
+    hostProxyAbort = abort;
+    const hostProxy = await env.maintainHostProxy({ signal: abort.signal });
     hostProxyCheckRunning = false;
+    hostProxyAbort = null;
     // 检查可能比 stop 活得久；停掉之后不能再写共享状态，否则会覆盖下一个实例的结论。
     if (!stopped) update({ hostProxy });
   }
@@ -488,6 +493,8 @@ export function startClientBridge(
   function stop(): void {
     if (stopped) return;
     stopped = true;
+    // 还在跑的 host 代理检查看到信号就放弃，不会在退出清理释放代理之后又把它建出来。
+    hostProxyAbort?.abort();
     stopActivity();
     if (timer) {
       clearTimeout(timer);
