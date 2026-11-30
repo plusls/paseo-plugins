@@ -8,8 +8,11 @@ import { join } from "node:path";
  * 就是 statusline 的 total_input_tokens 口径。
  *
  * Paseo 的 lastUsage.outputTokens 在 turn_completed 后是结果消息里的累计值，
- * 不是最后一条消息的输出，不能直接拿来做减法。因此这里只读取 usage 字段，
- * 不读取、不记录消息正文。
+ * 不是最后一条消息的输出，不能直接拿来做减法：在 Paseo 0.17.1 下实测，
+ * contextWindowUsedTokens - lastUsage.outputTokens 算出的 used 比 statusline 的
+ * total_input_tokens 小 2602。这个数值在 0.18.0 下没有复核，重新考虑这条减法之前，
+ * 要先用真实 transcript 里最后一条主链 assistant 的 usage 重新对比。
+ * 因此这里只读取 usage 字段，不读取、不记录消息正文。
  */
 export interface TranscriptUsage {
   inputTokens: number;
