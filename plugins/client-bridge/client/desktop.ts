@@ -7,14 +7,10 @@ import {
 import type { HostProxyInfo } from "./controller";
 
 /**
- * 这里访问 Paseo 桌面应用的私有桥，不在公开 SDK 里：
- * - desktop_daemon_status 只为拿桌面端的 Paseo home；
- * - read_file_base64 只允许读取 <paseoHome>/desktop-attachments 下的文件。
- *
- * helper 在 desktop-attachments/client-helper 放了一个指向 ready 目录的窄链接，
- * 因此插件只读得到 ready.json，读不到 helper 的配置和日志。路径校验按字符串前缀
- * 比较、不解析 realpath；Paseo 以后若改成解析 realpath，这个读法会失效，需要改用
- * helper 直接写 attachments 或手动配置。
+ * 这里访问 Paseo 桌面应用的私有桥，不在公开 SDK 里：desktop_daemon_status 只为拿桌面端的 Paseo home，
+ * read_file_base64 只读 desktop-attachments 下经窄链接暴露的 ready 目录。窄链接把可读范围限制在 ready/
+ * 所依赖的路径校验前提，以及 Paseo 收紧校验后要改用哪种读法，见 plugins/client-bridge/README.md 的
+ * “文件位置和窄链接”。
  */
 
 interface HostProxyStatus {

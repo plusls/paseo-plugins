@@ -7,14 +7,9 @@ import {
 import { helperResponds } from "./helper-health";
 
 /**
- * 这里访问 Paseo 桌面应用的私有桥，不在公开 SDK 里：
- * - desktop_daemon_status 只为拿桌面端的 Paseo home；
- * - read_file_base64 只允许读取 <paseoHome>/desktop-attachments 下的文件。
- *
- * client-bridge 的 helper 在 desktop-attachments/client-helper 放了一个指向 ready 目录的
- * 窄链接，因此适配器可以读到 ready.json 里的 sshAgentTarget，读不到 helper 的日志和配置。
- * 这个读取方式依赖 Paseo 的路径检查只做字符串前缀匹配；Paseo 以后若改成解析 realpath，
- * 需要改用 helper 直接写 attachments 或手动配置。
+ * 这里访问 Paseo 桌面应用的私有桥（desktop_daemon_status、read_file_base64），读取 client-bridge 的 helper
+ * 经窄链接暴露的 ready.json 里的 sshAgentTarget。窄链接把可读范围限制在 ready/ 所依赖的路径校验前提，
+ * 以及 Paseo 收紧校验后要改用哪种读法，见 plugins/client-bridge/README.md 的“文件位置和窄链接”。
  */
 
 interface PaseoDesktopBridge {
