@@ -53,11 +53,11 @@ macOS / Linux：
 curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.sh | sh
 ```
 
-脚本只负责下载 `client-helper.cjs`、寻找 Paseo 或 Node、把动作交给 helper。生命周期逻辑全部在 helper 里：`start`、`status`、`stop`、`restart`。Windows 上 `start` 和 `restart` 由 helper 的 `background` 动作转入后台运行；`status` 和 `stop` 仍在前台等待结果。
+脚本只负责下载 `client-helper.cjs`、寻找 Paseo 或 Node、把动作交给 helper。生命周期逻辑全部在 helper 里：`start`、`status`、`stop`、`restart`。Windows 上 `start` 由脚本转给 helper 的 `background` 动作、`restart` 由 helper 自己转入后台运行；`status` 和 `stop` 仍在前台等待结果。
 
 ### 生命周期命令
 
-Windows 上 `irm | iex` 只会执行默认的 `start`。其他动作把下载内容包成 scriptblock，再把动作作为参数传进去。`start` 和 `restart` 通过 helper 的 `background` 动作转入后台执行；`status` 和 `stop` 在前台执行：
+Windows 上 `irm | iex` 只会执行默认的 `start`。其他动作把下载内容包成 scriptblock，再把动作作为参数传进去。`start` 通过 helper 的 `background` 动作转入后台执行，`restart` 整条交给 helper 的 `restart` 动作；`status` 和 `stop` 在前台执行：
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/client-bridge/bin/start-helper.ps1))) status
@@ -78,7 +78,7 @@ curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/c
 - `start`：默认动作。Windows 上由 helper 的 `background` 动作转入后台运行；macOS/Linux 上前台运行。已有实例对 `/health` 给出有效应答（校验方式见下面的 `stop`）时打印 `already running` 并退出，不会启动第二个；Windows 后台启动时这条消息在 `helper-<时间>.out.log` 里。没有得到有效应答时不信任记录里的 PID，把 `ready.json` 当作残留清理后继续启动。两个 `start` 同时执行时用 `ready/start.lock` 串行化，拿不到锁的进程不会写出第二份 `ready.json`。锁文件先创建、后写入 pid：读不出 pid 且刚修改过的锁说明另一个进程正处在这两步之间，后来的进程报“另一个 client-helper 正在启动”后退出；只有超过 5 秒仍然没有 pid 的锁才当作残留清理（等待时间见 `bin/client-helper.ts` 的 `LOCK_INIT_GRACE_MS`）。
 - `status`：读取 `ready.json`，打印 `running`、`stopped` 或 `not responding`，以及 pid、端口、版本、启动时间和 helper 发现的 ssh-agent 目标。不打印 token。
 - `stop`：先用 `ready.json` 里的 token 向记录的端口发一次 `/health`，请求头里带一个随机挑战；只有应答是 200、`ok` 为 true、PID 与记录一致，并且 `proof` 等于用 token 对挑战算出的 HMAC-SHA256 时，才向记录的 PID 发信号并等待退出，必要时强制结束。Bearer token 只证明调用方有 token，证明不了端口上应答的是谁；要求应答方用 token 对挑战给出 HMAC 之后，端口被别的服务复用时它就无法冒充 helper 让 `stop` 结束进程。没有得到有效应答时只清理 `ready.json`，不结束进程，避免 PID 被复用时错误地结束无关进程。版本低于 4 的旧 helper 不会回 `proof`，对它们沿用“200 + `ok` + PID”的判断（版本号见 `bin/client-helper.ts` 的 `PROOF_VERSION`）。Windows 上 `process.kill` 直接终止进程，残留的 `ready.json` 由 `stop` 清理。
-- `restart`：先 `stop` 再 `start`。Windows 上由 helper 的 `background` 动作转入后台运行，macOS/Linux 上前台运行。
+- `restart`：在一个 helper 进程里先 `stop` 再按平台启动 `start`，Windows 上转入后台运行，macOS/Linux 上前台运行；`stop` 这一步失败时仍然继续启动。Windows 的启动脚本只调用 helper 一次：PowerShell 在控制台里调用 GUI 子系统的 `Paseo.exe` 不会等它退出，脚本如果分两次调用 `stop` 和 `background`，两个进程会并发，`background` 抢在 `stop` 之前看到还在运行的旧实例就按 `already running` 返回，结果只停不起。
 - helper 在前台收到 SIGINT（Ctrl+C）、SIGTERM 或 SIGHUP（关闭终端）时，会先删除自己写的 `ready.json` 再退出；Windows 上关闭控制台窗口和 Ctrl+Break（SIGBREAK）也走同一个处理函数，信号注册见 `bin/client-helper.ts`。Windows 后台启动时关闭 PowerShell 窗口不会停止 helper，用 `stop` 停止。
 - helper 按自己的工作目录解析相对的 `PASEO_HOME`。Windows 上 `background` 拉起后台子进程时会把解析好的绝对路径传给子进程，因为子进程的工作目录换成了 `<PASEO_HOME>/client-helper`，沿用原值会按新目录再解析一次、落到另一个 home。
 

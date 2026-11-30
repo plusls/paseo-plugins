@@ -18,7 +18,7 @@ helper 把端口、PID、token、稳定 helperId 和本机 ssh-agent 目标写�
 
 `ready.json` 里的 `sshAgentTarget` 只是 helper 发现的本机 ssh-agent 目标，client-bridge 自己不使用；ssh-agent 转发在独立插件 [ssh-agent-bridge](../ssh-agent-bridge/OVERVIEW.md) 中实现。
 
-helper 不随插件自动启动，需要用户执行一键脚本。Windows 上 `start` 和 `restart` 由 helper 的 `background` 动作转入后台运行，关闭 PowerShell 窗口不会停止 helper；macOS/Linux 上仍在前台运行，按 Ctrl+C 停止。脚本支持 `start`、`status`、`stop`、`restart`。
+helper 不随插件自动启动，需要用户执行一键脚本。Windows 上 `start` 和 `restart` 由 helper 转入后台运行（`start` 经 `background` 动作，`restart` 在一个 helper 进程里先停后起），关闭 PowerShell 窗口不会停止 helper；macOS/Linux 上仍在前台运行，按 Ctrl+C 停止。脚本支持 `start`、`status`、`stop`、`restart`。
 
 ## 使用前提
 

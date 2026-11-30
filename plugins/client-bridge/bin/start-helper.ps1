@@ -2,9 +2,10 @@
 # `& ([scriptblock]::Create((irm <raw-url>))) status` 这样把动作作为参数传入。
 # 只负责下载 helper、寻找 Paseo 或 Node、把动作交给 client-helper.cjs；
 # start/status/stop/restart 的逻辑都在 helper 里，这个脚本不解析 ready、不调用 health、不结束进程。
-# start/restart 在前台执行 helper 的 background 动作，由 helper 自己拉起脱离控制台的子进程，
+# start 在前台执行 helper 的 background 动作，由 helper 自己拉起脱离控制台的子进程，
 # stdout/stderr 写到 <PASEO_HOME>\client-helper\helper-<时间>.out.log 和 .err.log；
-# 这样关闭 PowerShell 不会结束 helper。restart 先执行 stop，再执行 background；status/stop 仍在前台执行。
+# 这样关闭 PowerShell 不会结束 helper。restart 整条交给 helper 的 restart 动作，由它在一个进程里先 stop 再以后台方式启动；
+# status/stop 仍在前台执行。
 # 字符串字面量必须保持 ASCII：Windows PowerShell 5.1 会把无 BOM 的 UTF-8 脚本按 ANSI 读取，
 # 中文全角标点会破坏引号解析。中文只放在注释里。
 
@@ -107,15 +108,10 @@ $helperAction = if ($args.Count -ge 1) {
   Write-Host "helper: $helperPath"
   Write-Host "action: $helperAction"
 
-  if ($helperAction -eq "restart") {
-    # stop 失败不阻止重新启动，例如旧实例的 ready.json 已经损坏。
-    Invoke-Helper "stop"
-    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-      Write-Warning "stop failed with code $LASTEXITCODE; continuing with background start"
-    }
-  }
-
-  if ($helperAction -eq "start" -or $helperAction -eq "restart") {
+  # restart 不在这里拆成 stop 和 background 两次调用：PowerShell 在控制台里调用 GUI 子系统的 Paseo.exe 不会等它退出，
+  # 两个进程并发时 background 会抢在 stop 之前看到还在运行的旧实例并按 already running 返回，结果只停不起。
+  # restart 整条交给 helper，由它在一个进程里先 stop 再以后台方式启动；stop 失败时它同样继续启动。
+  if ($helperAction -eq "start") {
     # 由 helper 自己创建脱离控制台的子进程；这里必须前台等待 background 返回，
     # 不能再用 Start-Process，否则关闭 PowerShell 时 helper 会一起退出。
     Invoke-Helper "background"
