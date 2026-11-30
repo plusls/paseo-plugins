@@ -46,6 +46,8 @@ paseo plugin install "$PWD/plugins/session-location"
 
 ## 开发
 
+需要 Node.js 22.13.0 或更高版本：`human-tokens` 的 daemon 代码使用 `node:sqlite`，它从 22.13.0 起不再需要 `--experimental-sqlite` 开关。CI 使用 Node 22。
+
 在仓库根目录安装全部插件的开发依赖：
 
 ```bash
@@ -77,6 +79,8 @@ pnpm --filter client-bridge test
 pnpm --filter ssh-agent-bridge test
 ```
 
+`client-bridge` 的 `test` 会先执行 `build:helper`，重写已跟踪的 `plugins/client-bridge/bin/client-helper.cjs`。只跑测试时这个文件也会出现在 `git status` 里；本机 TypeScript 版本与提交时不同的话，还会留下内容差异。
+
 ## Git hook
 
 仓库提供 `.githooks/pre-commit`，提交前运行全部插件的 lint 和 typecheck。克隆后执行一次：
@@ -89,7 +93,7 @@ pnpm run hooks:install
 
 ## CI
 
-`.github/workflows/ci.yml` 在 push 和 pull request 时运行 lint、typecheck，并为每个插件生成 tgz 包。打包产物作为 workflow artifact 上传，保留 30 天。CI 不创建 release，也不发布到 npm。
+`.github/workflows/ci.yml` 在 push 和 pull request 时运行 lint、typecheck、`client-bridge` 和 `ssh-agent-bridge` 的测试，并为每个插件生成 tgz 包。测试之后 CI 检查 `plugins/client-bridge/bin/client-helper.cjs` 已经提交，并且与测试时重新构建的结果一致。打包产物作为 workflow artifact 上传，保留 30 天。CI 不创建 release，也不发布到 npm。
 
 ## 目录结构
 
