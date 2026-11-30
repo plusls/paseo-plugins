@@ -1271,9 +1271,8 @@ async function main() {
             return;
         case "restart":
             // restart 在一个进程里顺序完成 stop 和启动，Windows 上启动这一步和 background 动作一样转入后台。
-            // 不能让 Windows 的启动脚本把 restart 拆成 stop 和 background 两次调用：PowerShell 在控制台里调用
-            // GUI 子系统的 Paseo.exe 不会等它退出，两个进程会并发，background 抢在 stop 之前看到还在运行的旧实例
-            // 就按 already running 返回，结果只停不起，见 bin/start-helper.ps1。
+            // 为什么不能由 Windows 的启动脚本拆成 stop 和 background 两次调用，见 plugins/client-bridge/README.md
+            // “生命周期命令”一节的 restart 条目。
             // stop 失败不阻止重新启动，例如旧实例的 ready.json 已经损坏。
             try {
                 await stopHelper(paths);

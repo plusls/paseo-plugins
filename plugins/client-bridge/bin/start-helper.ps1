@@ -108,9 +108,8 @@ $helperAction = if ($args.Count -ge 1) {
   Write-Host "helper: $helperPath"
   Write-Host "action: $helperAction"
 
-  # restart 不在这里拆成 stop 和 background 两次调用：PowerShell 在控制台里调用 GUI 子系统的 Paseo.exe 不会等它退出，
-  # 两个进程并发时 background 会抢在 stop 之前看到还在运行的旧实例并按 already running 返回，结果只停不起。
-  # restart 整条交给 helper，由它在一个进程里先 stop 再以后台方式启动；stop 失败时它同样继续启动。
+  # restart 整条交给 helper，由它在一个进程里先 stop 再以后台方式启动；不能在这里拆成 stop 和 background
+  # 两次调用，原因见 plugins/client-bridge/README.md“生命周期命令”一节的 restart 条目。
   if ($helperAction -eq "start") {
     # 由 helper 自己创建脱离控制台的子进程；这里必须前台等待 background 返回，
     # 不能再用 Start-Process，否则关闭 PowerShell 时 helper 会一起退出。
