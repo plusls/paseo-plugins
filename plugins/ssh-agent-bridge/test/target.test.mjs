@@ -72,6 +72,21 @@ test("同一 client 重新订阅后，旧订阅的 abort 不影响新目标", { 
   tracker.close();
 });
 
+test("同一 client 的多个窗口同时订阅时，当前订阅的窗口断开后由仍在线的窗口接替", { timeout: 15000 }, () => {
+  // Paseo 每个窗口各加载一份插件 client，它们用同一个 helperId 订阅。
+  const { tracker, subscribe } = createHarness();
+  const firstWindow = subscribe("c1", TARGET_A);
+  const secondWindow = subscribe("c1", TARGET_C);
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_C));
+
+  secondWindow.abort();
+  assert.deepEqual(tracker.targetFor("c1"), active("c1", TARGET_A));
+
+  firstWindow.abort();
+  assert.equal(tracker.targetFor("c1"), null);
+  tracker.close();
+});
+
 test("override 替换自动目标，null 表示自动，更新立即生效", { timeout: 15000 }, () => {
   const { tracker, subscribe, setOverrides } = createHarness({ c1: TARGET_B });
   subscribe("c1", TARGET_A);

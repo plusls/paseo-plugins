@@ -32,20 +32,25 @@ export function createSshAgentTargetTracker(
   server: PluginServerContext,
   overrides: () => SshAgentTargetOverrides,
 ): SshAgentTargetTracker {
-  const subscribers = new Map<string, Subscriber>();
+  // 同一台机器的多个 Paseo 窗口用同一个 helperId 各自订阅，见 client-bridge 的 server/link.ts。
+  // 数组按订阅顺序排列，最后一个是当前订阅者，沿用它的目标；它断开后由还在线的窗口里最后订阅的那个接替。
+  const subscribers = new Map<string, Subscriber[]>();
 
   server.handle(sshAgentTargetSubscription, (input, context) => {
     const subscriber: Subscriber = { target: input.target };
-    subscribers.set(input.clientId, subscriber);
+    subscribers.set(input.clientId, [...(subscribers.get(input.clientId) ?? []), subscriber]);
     void context.push({ type: "status" }).catch(() => {
       // 订阅刚断开时 push 会失败；abort 回调会负责清理。
     });
     context.signal.addEventListener(
       "abort",
       () => {
-        // 同一个 client 可能已经重新订阅；旧订阅的 abort 不能删掉新记录。
-        if (subscribers.get(input.clientId) !== subscriber) return;
-        subscribers.delete(input.clientId);
+        const current = subscribers.get(input.clientId);
+        if (!current?.includes(subscriber)) return;
+        // 只移除断开的这个订阅；它排在最前时后面的订阅都还在线，最后一个接替成为当前订阅者。
+        const remaining = current.filter((item) => item !== subscriber);
+        if (remaining.length === 0) subscribers.delete(input.clientId);
+        else subscribers.set(input.clientId, remaining);
       },
       { once: true },
     );
@@ -53,7 +58,8 @@ export function createSshAgentTargetTracker(
 
   return {
     targetFor(clientId) {
-      const subscriber = subscribers.get(clientId);
+      const list = subscribers.get(clientId);
+      const subscriber = list?.[list.length - 1];
       if (!subscriber) return null;
       // null 覆盖值（自动）和没有覆盖记录都回退到 helper 上报的目标。
       const target = overrides()[clientId] ?? subscriber.target;
