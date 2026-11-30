@@ -79,7 +79,7 @@ curl -fsSL https://raw.githubusercontent.com/plusls/paseo-plugins/main/plugins/c
 - `status`：读取 `ready.json`，打印 `running`、`stopped` 或 `not responding`，以及 pid、端口、版本、启动时间和 helper 发现的 ssh-agent 目标。不打印 token。
 - `stop`：先用 `ready.json` 里的 token 向记录的端口发一次 `/health`，请求头里带一个随机挑战；只有应答是 200、`ok` 为 true、PID 与记录一致，并且 `proof` 等于用 token 对挑战算出的 HMAC-SHA256 时，才向记录的 PID 发信号并等待退出，必要时强制结束。Bearer token 只证明调用方有 token，证明不了端口上应答的是谁；要求应答方用 token 对挑战给出 HMAC 之后，端口被别的服务复用时它就无法冒充 helper 让 `stop` 结束进程。没有得到有效应答时只清理 `ready.json`，不结束进程，避免 PID 被复用时错误地结束无关进程。版本低于 4 的旧 helper 不会回 `proof`，对它们沿用“200 + `ok` + PID”的判断（版本号见 `bin/client-helper.ts` 的 `PROOF_VERSION`）。Windows 上 `process.kill` 直接终止进程，残留的 `ready.json` 由 `stop` 清理。
 - `restart`：先 `stop` 再 `start`。Windows 上由 helper 的 `background` 动作转入后台运行，macOS/Linux 上前台运行。
-- macOS/Linux 上 helper 在前台被 Ctrl+C、关闭终端（SIGHUP）或收到 SIGBREAK 时，会先删除自己写的 `ready.json` 再退出。Windows 后台启动时关闭 PowerShell 窗口不会停止 helper，用 `stop` 停止。
+- helper 在前台收到 SIGINT（Ctrl+C）、SIGTERM 或 SIGHUP（关闭终端）时，会先删除自己写的 `ready.json` 再退出；Windows 上关闭控制台窗口和 Ctrl+Break（SIGBREAK）也走同一个处理函数，信号注册见 `bin/client-helper.ts`。Windows 后台启动时关闭 PowerShell 窗口不会停止 helper，用 `stop` 停止。
 - helper 按自己的工作目录解析相对的 `PASEO_HOME`。Windows 上 `background` 拉起后台子进程时会把解析好的绝对路径传给子进程，因为子进程的工作目录换成了 `<PASEO_HOME>/client-helper`，沿用原值会按新目录再解析一次、落到另一个 home。
 
 下载失败时，平台脚本会继续使用 `<PASEO_HOME>/client-helper/client-helper.cjs` 的本地副本，并打印警告；只有本地也没有副本时才报错退出。
@@ -166,7 +166,7 @@ link service 的 socket 目录要求是当前用户拥有的 0700 真实目录�
 ## 工作原理
 
 1. helper 启动后监听 `127.0.0.1` 的随机端口，生成 32 字节随机 token，把端口、PID、token、启动时间和本机 ssh-agent 目标原子写入 `ready.json`。
-2. 桌面客户端插件低频读取 `ready.json`，用 token 调用 `/health`，成功后以 helper 的 `helperId` 作为 `clientId` 订阅 `client-link.tunnel`，注册为 daemon 上的 client。桌面端监听焦点、指针、键盘、滚轮、触摸和可见性变化，节流上报用户交互；daemon 按最后一次交互选择活跃 client，没有交互记录时按最后订阅。
+2. 桌面客户端插件低频读取 `ready.json`，用 token 调用 `/health`，成功后以 helper 的 `helperId` 作为 `clientId` 订阅 `client-link.tunnel`，注册为 daemon 上的 client。同一台机器的每个 Paseo 窗口都加载一份插件 client，它们用同一个 `helperId` 订阅，在 daemon 上只算一个 client：tunnel 请求交给最后订阅的窗口，还没配对的请求在这个窗口断开时失败；状态变化推给这个 `helperId` 的全部窗口，当前窗口断开后由还在线的窗口接替，全部断开才释放这个 client。桌面端监听焦点、指针、键盘、滚轮、触摸和可见性变化，节流上报用户交互；daemon 按最后一次交互选择活跃 client，没有交互记录时按最后订阅。
 3. 插件加载时就在 `127.0.0.1` 上启动常驻 TCP listener。daemon 插件通过 link service 请求目标时，本插件为这次转发生成一次性 ticket 和 32 字节 ack，把 `{ requestId, target, requestedBy, port, ticket, ack }` 推给对应的 client。
 4. 桌面客户端把同一份信息 POST 到 helper 的 `/tunnel`，并带上桌面端为该 host 维护的本地 SOCKS5 端口（如果存在）。helper 先连接目标，再连接 daemon：有 SOCKS5 端口时先连本机代理，用 `CONNECT 127.0.0.1:<port>` 让代理在 daemon 宿主侧打开 listener；没有时直接连 `127.0.0.1:<port>`。连接建立后写出 ticket，daemon 按 ticket 找到请求后写回 ack。
 5. helper 用 `timingSafeEqual` 校验 ack，确认对端确实是 daemon 且目标仍然存活后，向 daemon 写 1 字节确认。daemon 收到确认才把通道交给调用方，避免目标在握手窗口断开时调用方拿到一条已经失效的通道。校验失败或确认前断开都返回错误并清理；配对前有超时。
@@ -182,7 +182,7 @@ host 代理是 Paseo 桌面端为远程 host 维护的本机 SOCKS5：Electron m
 - 读取 `globalThis.__paseoHostRuntimeStore` 上的 store，取这个 host 保存的连接和当前活跃连接。判定规则按 Paseo 自己的 `classifyHostBrowserRouting` 移植：本机 host（directSocket、directPipe 或 endpoint 是 loopback 的 directTcp）不需要代理；多跳路由的 host 不支持；host 不在线时等下一轮；其余情况用活跃连接拼出 target。Paseo 还要求 daemon 声明 `features.networkTunnel`（0.18.0 起才有），本插件本身就要求 Paseo 0.18.0 以上，这一条不单独检查
 - 判定为远程 host 时，下面几种情况调用 `paseoDesktop.browser.ensureHostProxy({ serverId, target })`，其余时候只查询状态并返回已有的端口：
   - 本插件实例第一次见到这个远程 host。主进程里的条目可能是上一个插件实例（reload、停用后重新启用）留下的，里面的 target 不一定还是现在选中的连接，所以每个实例第一次判定为远程 host 的那一轮都要把当前 target 交给主进程同步一次。这一轮不带 `forceReconnect`，target 没变时主进程什么都不做
-  - 活跃连接的 target 变了，也就是用户在 Paseo 里换了连接。切换连接时 Paseo 会短暂经过 `connecting`，5 秒一次的轮询可能完全看不到这一段，所以 target 的变化单独和上一轮记下的 target 比较。主进程发现 target 不同，会关闭旧 tunnel 并按新 target 重连。target 变了、tunnel 还没就绪而 host 又正好恢复上线时，这一轮同时满足下一条
+  - 活跃连接的 target 变了，也就是用户在 Paseo 里换了连接。切换连接时 Paseo 会短暂经过 `connecting`，一轮轮询的间隔比这一段长得多，可能完全跳过它，所以 target 的变化单独和上一轮记下的 target 比较。主进程发现 target 不同，会关闭旧 tunnel 并按新 target 重连。target 变了、tunnel 还没就绪而 host 又正好恢复上线时，这一轮同时满足下一条
   - host 从非 online 回到 online，且 tunnel 的状态不是 `ready`。这一轮带 `forceReconnect: true` 立即重建，这是唯一带 `forceReconnect` 的情况。tunnel 已是 `ready` 时不动它：打开过内置浏览器的 host 在上线那一刻已经被 Paseo 自己的恢复逻辑强制重连过，轮询晚到的这一轮再来一次，会把刚恢复的 tunnel 和上面的流再断一次；真正的半开 tunnel 由 Paseo 的 mux 心跳在超时后关闭并转为 `reconnecting`，下次 SOCKS5 使用时按需重连
   - 代理还没启动，或状态是 `error`
 

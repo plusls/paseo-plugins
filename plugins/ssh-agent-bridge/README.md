@@ -31,7 +31,7 @@ paseo plugin install "$PWD/plugins/ssh-agent-bridge"
 1. daemon 上，插件 server 在 Paseo home 下监听一个本机 Unix socket（Windows 上是命名管道），作为 ssh-agent 的替身。
 2. 插件通过 `agent.open.before` 和 `terminal.create.before` hook 给 agent 和终端注入 `SSH_AUTH_SOCK`，只在请求的 `env` 覆盖里没有显式写出 `SSH_AUTH_SOCK` 时注入；写成空字符串表示有意置空，同样不覆盖。listener 没启动成功时不注入。terminal hook 覆盖应用里的新终端和终端 profile、CLI/SDK/插件创建的终端、agent 用 Paseo 工具打开的终端，以及 `paseo.json` 脚本、服务和 worktree 终端。
 3. 桌面客户端上，插件 client 低频读取 helper 的 `ready.json`（轮询间隔见 `plugins/ssh-agent-bridge/client/controller.ts`），读到后带着里面的 token 请求 helper 的 `/health`，应答 200、`ok` 为 true 且 pid 与记录一致才认为 helper 在运行（见 `plugins/ssh-agent-bridge/client/helper-health.ts`）。helper 被强杀后留下的 `ready.json` 不会被当成运行中，设置页也不会把它显示为运行中。确认之后订阅 `ssh-agent-bridge.target`，把上报方 ID 和发现的 `sshAgentTarget` 一起告诉 daemon，目标可以是 null。只有 helper 未运行、不再应答 `/health` 或读不到 ready 时才释放订阅。
-4. daemon 侧按 `helperId` 合并设置里的覆盖值：没有覆盖记录或值为 null 时使用 helper 自动发现的目标。ssh 客户端连接假 socket 时，插件 server 先通过 client-bridge 的 link service 查询当前按最后交互选出的活跃 client，再取该 client 合并后的目标，并带着它的 `helperId` 请求 tunnel。client-bridge 只把请求交给这个 helper 的通道，完成配对后本插件把 ssh 客户端和这条通道原样对接，不解析 ssh-agent 协议。
+4. daemon 侧按 `helperId` 保存订阅上报的目标，再合并设置里的覆盖值：没有覆盖记录或值为 null 时使用 helper 自动发现的目标。同一台机器的多个窗口用同一个 `helperId` 各自订阅，以最后订阅且仍在线的窗口上报的目标为准。ssh 客户端连接假 socket 时，插件 server 先通过 client-bridge 的 link service 查询当前按最后交互选出的活跃 client，再取该 client 合并后的目标，并带着它的 `helperId` 请求 tunnel。client-bridge 只把请求交给这个 helper 的通道，完成配对后本插件把 ssh 客户端和这条通道原样对接，不解析 ssh-agent 协议。
 5. 没有活跃桌面 client、有效目标为空、link service 不可用或转发失败时，回退到 daemon 进程自己的 `SSH_AUTH_SOCK`。两者都没有时，按 ssh-agent 协议返回 `SSH_AGENT_FAILURE` 并关闭连接。
 
 同一次 daemon 运行中，client-bridge 按最后一次用户交互选择活跃 client；本插件查询到这个 client 后使用它上报的目标。tunnel 只发给这个 helper，不会落到另一台机器。
