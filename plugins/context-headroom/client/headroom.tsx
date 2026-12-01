@@ -116,8 +116,10 @@ interface AgentPill {
 }
 
 /**
- * 为每个打开中的 agent 注册 composer pill。
- * agent 列表本身是 Paseo 的订阅推送；usage 数值由插件订阅按 agent 推送。
+ * 为目录里的每个 agent 注册 composer pill。
+ * 目录按 updated_at 分页（默认 200），先翻完所有页；订阅快照只有第一页，
+ * 只用来补注册，移除只能依赖 remove 事件。
+ * usage 数值由插件订阅按 agent 推送。
  */
 export function contributeHeadroomPills(client: PluginClientContext): () => void {
   const pills = new Map<string, AgentPill>();
@@ -188,18 +190,15 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
 
   void client.paseo.agents
     .list({ subscribe: {}, signal: lifetime.signal })
-    .then(({ entries, subscription }) => {
+    .then(async ({ entries, pageInfo, subscription }) => {
       const registerEntries = (agents: readonly PaseoAgent[]) => {
         for (const agent of agents) registerPill(agent);
       };
-      registerEntries(entries.map((entry) => entry.agent));
 
+      // 先挂订阅再翻页：翻页期间新建的 agent 靠 upsert 补上。
+      // snapshot 只有第一页，不能拿它判断“不在页里就是被移除”，移除只认 remove。
       subscription.subscribe({
         snapshot: ({ entries: current }) => {
-          const currentIds = new Set(current.map((entry) => entry.agent.id));
-          for (const agentId of [...pills.keys()]) {
-            if (!currentIds.has(agentId)) removePill(agentId);
-          }
           registerEntries(current.map((entry) => entry.agent));
         },
         update: (message) => {
@@ -217,6 +216,19 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
           }
         },
       });
+
+      registerEntries(entries.map((entry) => entry.agent));
+
+      // 列表按 updated_at 排序，翻页期间可能有 agent 换页；重复项由 registerPill 的 Map 去重
+      let cursor = pageInfo.hasMore ? (pageInfo.nextCursor ?? null) : null;
+      while (cursor) {
+        const page = await client.paseo.agents.list({
+          page: { limit: 200, cursor },
+          signal: lifetime.signal,
+        });
+        registerEntries(page.entries.map((entry) => entry.agent));
+        cursor = page.pageInfo.hasMore ? (page.pageInfo.nextCursor ?? null) : null;
+      }
     })
     .catch((error: unknown) => {
       if (!lifetime.signal.aborted) {
