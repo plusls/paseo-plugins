@@ -119,7 +119,6 @@ interface AgentPill {
 interface FocusedPillSubscription {
   agentId: string;
   subscription: PluginSubscriptionHandle;
-  released: boolean;
 }
 
 interface DirectoryRead {
@@ -131,15 +130,17 @@ interface DirectoryRead {
  * 为目录里的每个 agent 注册 composer pill，只有当前聚焦的 agent 才订阅 usage。
  * 目录按 updated_at 分页（默认 200），每次快照后翻完剩余页；读完整目录时
  * 清掉不再出现的旧注册，覆盖断线期间被归档、收不到 remove 事件的 agent。
+ * 这段生命周期骨架与 plugins/session-location/client/location.tsx 的
+ * contributeLocationPills 同源；插件编译器不允许跨插件目录导入，修改时两边同步。
  */
 export function contributeHeadroomPills(client: PluginClientContext): () => void {
   const pills = new Map<string, AgentPill>();
-  // 翻页可能比同一 agent 的 remove 事件晚返回；记下移除的 id，挡住旧页数据。
-  // agent id 不会复用，归档后再出现时由 upsert 清除。
+  // 只挡住本轮翻页里比 remove 更早生成、却更晚返回的页；每次快照都会清空，
+  // 快照本身已经反映了之前的 remove，恢复归档的 agent 会重新出现
   const removedAgentIds = new Set<string>();
   const lifetime = new AbortController();
   let focused: FocusedPillSubscription | null = null;
-  // 一次目录核对期间读到的 id 和收到的实时更新；被新快照取代的核对只登记不清理
+  // 一次目录核对期间读到的 id 和收到的实时更新；被新快照取代的核对立即停止
   let activeRead: DirectoryRead | null = null;
   let readGeneration = 0;
 
@@ -147,7 +148,6 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
     const current = focused;
     focused = null;
     if (!current) return;
-    current.released = true;
     void current.subscription.release().catch((error: unknown) => {
       if (!lifetime.signal.aborted) {
         console.error(`context-headroom: 释放 agent ${current.agentId} 订阅失败`, error);
@@ -186,11 +186,11 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
           },
         },
       );
-      const entry: FocusedPillSubscription = { agentId, subscription, released: false };
+      const entry: FocusedPillSubscription = { agentId, subscription };
       focused = entry;
       // daemon 确认前就释放时 ready 会以 "Subscription released" 拒绝，这是正常路径
       void subscription.ready.catch((error: unknown) => {
-        if (entry.released || lifetime.signal.aborted) return;
+        if (focused !== entry) return;
         const message = error instanceof Error ? error.message : String(error);
         console.error(`context-headroom: agent ${agentId} 订阅启动失败`, error);
         pills
@@ -256,18 +256,14 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
   };
 
   const registerEntries = (agents: readonly PaseoAgent[]) => {
-    for (const agent of agents) {
-      if (removedAgentIds.has(agent.id)) continue;
-      registerPill(agent);
-    }
+    for (const agent of agents) registerPill(agent);
   };
 
   /**
    * 从一个快照开始翻完剩余页，逐个登记目录条目；一次完整读取结束后，
    * 清掉不在目录里、读取期间也没有实时更新的药丸注册（断线期间被归档的 agent
-   * 不会再有 remove 事件）。翻页途中换页或新增的 agent 必然伴随 updated_at
-   * 变化并产生实时更新，靠 touched 排除，避免误删。
-   * 被更新的快照取代时只登记条目，不做清理。
+   * 不会再有 remove 事件）。翻页期间收到的实时更新记进 touched，不参与清理。
+   * 被更新的快照取代时立即停止，丢弃在途的页，登记和清理由新一轮读取负责。
    */
   const readDirectory = async (
     snapshotAgents: readonly PaseoAgent[],
@@ -297,8 +293,6 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
       if (generation !== readGeneration || lifetime.signal.aborted) return;
       for (const agentId of [...pills.keys()]) {
         if (read.seen.has(agentId) || read.touched.has(agentId)) continue;
-        // 挡住更早发起、晚返回的翻页结果把它重新注册回来
-        removedAgentIds.add(agentId);
         removePill(agentId);
       }
     } finally {
@@ -313,6 +307,9 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
       // snapshot 只有第一页；每次快照（包括重连）都翻完剩余页并核对注册。
       subscription.subscribe({
         snapshot: ({ entries, pageInfo }) => {
+          // 快照已经反映它之前收到的所有 remove；恢复归档的 agent 会重新出现在快照或
+          // 后续页里，不能再用旧的 tombstone 挡住。快照之后重放的 remove 会重新标记。
+          removedAgentIds.clear();
           const agents = entries.map((entry) => entry.agent);
           registerEntries(agents);
           void readDirectory(

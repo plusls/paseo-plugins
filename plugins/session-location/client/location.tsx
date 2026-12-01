@@ -172,6 +172,8 @@ interface DirectoryRead {
  * 给所有 agent 常驻订阅代价太高。
  * 目录按 updated_at 分页（默认 200），每次快照后翻完剩余页；读完整目录时
  * 清掉不再出现的旧注册，覆盖断线期间被归档、收不到 remove 事件的 agent。
+ * 这段生命周期骨架与 plugins/context-headroom/client/headroom.tsx 的
+ * contributeHeadroomPills 同源；插件编译器不允许跨插件目录导入，修改时两边同步。
  */
 export function contributeLocationPills(client: PluginClientContext): () => void {
   const pills = new Map<string, AgentPill>();
