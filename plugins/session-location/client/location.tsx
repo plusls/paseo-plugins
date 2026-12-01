@@ -1,14 +1,16 @@
 import type { PaseoAgent } from "@getpaseo/client";
 import {
+  useComposers,
   useSubscription,
   type PluginButtonContentProps,
+  type PluginButtonIconProps,
   type PluginButtonRegistration,
   type PluginClientContext,
   type PluginHostProps,
   type PluginSubscriptionHandle,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { locationSubscription, type LocationSnapshot } from "../shared/location";
 
@@ -152,27 +154,125 @@ function formatTime(iso: string): string {
 interface AgentPill {
   workspaceId: string;
   registration: PluginButtonRegistration;
+}
+
+interface FocusedPillSubscription {
+  agentId: string;
   subscription: PluginSubscriptionHandle;
+  released: boolean;
+}
+
+interface DirectoryRead {
+  seen: Set<string>;
+  touched: Set<string>;
 }
 
 /**
- * 为每个打开中的 agent 注册 composer pill。
- * agent 列表本身是 Paseo 的订阅推送；会话位置由插件订阅按 agent 推送。
+ * 为目录里的每个 agent 注册 composer pill，只有当前聚焦的 agent 才读取会话位置。
+ * 每个位置订阅在服务端要开一份 agent 目录观察和一个 transcript watcher，
+ * 给所有 agent 常驻订阅代价太高。
+ * 目录按 updated_at 分页（默认 200），每次快照后翻完剩余页；读完整目录时
+ * 清掉不再出现的旧注册，覆盖断线期间被归档、收不到 remove 事件的 agent。
  */
 export function contributeLocationPills(client: PluginClientContext): () => void {
   const pills = new Map<string, AgentPill>();
+  // 翻页可能比同一 agent 的 remove 事件晚返回；记下移除的 id，挡住旧页数据。
+  // agent id 不会复用，归档后再出现时由 upsert 清除。
+  const removedAgentIds = new Set<string>();
   const lifetime = new AbortController();
+  let focused: FocusedPillSubscription | null = null;
+  // 一次目录核对期间读到的 id 和收到的实时更新；被新快照取代的核对只登记不清理
+  let activeRead: DirectoryRead | null = null;
+  let readGeneration = 0;
+
+  const releaseFocused = () => {
+    const current = focused;
+    focused = null;
+    if (!current) return;
+    current.released = true;
+    void current.subscription.release().catch((error: unknown) => {
+      if (!lifetime.signal.aborted) {
+        console.error(`session-location: 释放 agent ${current.agentId} 订阅失败`, error);
+      }
+    });
+  };
+
+  const blurAgent = (agentId: string) => {
+    if (focused?.agentId !== agentId) return;
+    releaseFocused();
+  };
+
+  const focusAgent = (agentId: string) => {
+    if (focused?.agentId === agentId) return;
+    releaseFocused();
+    if (lifetime.signal.aborted || !pills.has(agentId)) return;
+    try {
+      const subscription = client.subscribe(
+        locationSubscription,
+        { agentId },
+        (snapshot) => {
+          pills.get(agentId)?.registration.update({
+            title: `会话目录：${snapshot.cwd}`,
+            label: formatPillPath(snapshot.cwd, snapshot.workspaceDirectory),
+          });
+        },
+        {
+          // 不传 signal：SDK 会给每次订阅在插件 lifetime 上挂一个到卸载才移除的 abort 监听，
+          // 反复切换 agent 会越积越多；失焦和插件卸载都由 releaseFocused 负责释放。
+          onClosed: ({ error }) => {
+            if (!error || lifetime.signal.aborted) return;
+            console.error(`session-location: agent ${agentId} 订阅关闭`, error);
+            pills
+              .get(agentId)
+              ?.registration.update({ title: `会话目录不可用：${error.message}`, label: "不可用" });
+          },
+        },
+      );
+      const entry: FocusedPillSubscription = { agentId, subscription, released: false };
+      focused = entry;
+      // daemon 确认前就释放时 ready 会以 "Subscription released" 拒绝，这是正常路径
+      void subscription.ready.catch((error: unknown) => {
+        if (entry.released || lifetime.signal.aborted) return;
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`session-location: agent ${agentId} 订阅被拒绝`, error);
+        pills
+          .get(agentId)
+          ?.registration.update({ title: `会话目录不可用：${message}`, label: "不可用" });
+      });
+    } catch (error) {
+      console.error(`session-location: 订阅 agent ${agentId} 失败`, error);
+      pills.get(agentId)?.registration.update({ title: "会话目录不可用", label: "不可用" });
+    }
+  };
 
   const removePill = (agentId: string) => {
     const pill = pills.get(agentId);
     if (!pill) return;
     pills.delete(agentId);
     pill.registration.remove();
-    void pill.subscription.release().catch((error: unknown) => {
-      if (!lifetime.signal.aborted) {
-        console.error(`session-location: 释放 agent ${agentId} 订阅失败`, error);
+    blurAgent(agentId);
+  };
+
+  /**
+   * icon 只在该 agent 的 composer 上渲染；用 composer 对象引用判断它是不是当前聚焦的那一个。
+   * SDK 约定 `{ focused: true }` 和 `{ agentId }` 解析到同一个 PluginComposer，host 按 composer state 缓存。
+   * pill 必须保持 visible，否则 icon 不渲染，就再也没有东西能报告焦点。
+   */
+  const LocationPillIcon = (props: PluginButtonIconProps) => {
+    const agentId = props.context === "agent" ? props.agentId : "";
+    const focusedComposer = useComposers({ focused: true })[0] ?? null;
+    const ownComposer = useComposers({ agentId })[0] ?? null;
+    const onScreen = focusedComposer !== null && focusedComposer === ownComposer;
+    useEffect(() => {
+      if (onScreen) {
+        focusAgent(agentId);
+      } else {
+        blurAgent(agentId);
       }
-    });
+      // composer 卸载（关掉 tab、回到 Home）后不会再有渲染来报告失焦，这里主动释放
+      return () => blurAgent(agentId);
+    }, [agentId, onScreen]);
+    return <Icon name="Folder" size={props.size} color={props.color} />;
   };
 
   const registerPill = (agent: PaseoAgent) => {
@@ -188,94 +288,112 @@ export function contributeLocationPills(client: PluginClientContext): () => void
       agentId: agent.id,
       button: {
         title: "会话目录",
-        icon: "Folder",
+        icon: LocationPillIcon,
         label: "加载中",
         behavior: { kind: "popover", Content: LocationPopover },
       },
     });
 
-    let subscription: PluginSubscriptionHandle;
-    try {
-      subscription = client.subscribe(
-        locationSubscription,
-        { agentId: agent.id },
-        (snapshot) => {
-          registration.update({
-            title: `会话目录：${snapshot.cwd}`,
-            label: formatPillPath(snapshot.cwd, snapshot.workspaceDirectory),
-          });
-        },
-        {
-          signal: lifetime.signal,
-          onClosed: ({ error }) => {
-            if (!error || lifetime.signal.aborted) return;
-            console.error(`session-location: agent ${agent.id} 订阅关闭`, error);
-            registration.update({ title: `会话目录不可用：${error.message}`, label: "不可用" });
-          },
-        },
-      );
-    } catch (error) {
-      registration.remove();
-      console.error(`session-location: 订阅 agent ${agent.id} 失败`, error);
-      return;
-    }
-
-    // 订阅被 daemon 拒绝时 ready 会 reject，不消费会变成未处理的 rejection
-    subscription.ready.catch((error: unknown) => {
-      if (lifetime.signal.aborted) return;
-      console.error(`session-location: agent ${agent.id} 订阅被拒绝`, error);
-      registration.update({ title: "会话目录不可用", label: "不可用" });
-    });
-
-    pills.set(agent.id, { workspaceId, registration, subscription });
+    pills.set(agent.id, { workspaceId, registration });
   };
 
-  void (async () => {
-    const first = await client.paseo.agents.list({ subscribe: {}, signal: lifetime.signal });
-    const agents = first.entries.map((entry) => entry.agent);
-    // 初始列表按页返回，超过 200 个活跃 agent 时后面的页要主动补齐
-    let cursor = first.pageInfo.hasMore ? (first.pageInfo.nextCursor ?? null) : null;
-    while (cursor) {
-      const page = await client.paseo.agents.list({
-        page: { limit: 200, cursor },
-        signal: lifetime.signal,
-      });
-      agents.push(...page.entries.map((entry) => entry.agent));
-      cursor = page.pageInfo.hasMore ? (page.pageInfo.nextCursor ?? null) : null;
+  const registerEntries = (agents: readonly PaseoAgent[]) => {
+    for (const agent of agents) {
+      if (removedAgentIds.has(agent.id)) continue;
+      registerPill(agent);
     }
+  };
 
-    const registerEntries = (current: readonly PaseoAgent[]) => {
-      for (const agent of current) registerPill(agent);
+  /**
+   * 从一个快照开始翻完剩余页，逐个登记目录条目；一次完整读取结束后，
+   * 清掉不在目录里、读取期间也没有实时更新的药丸注册（断线期间被归档的 agent
+   * 不会再有 remove 事件）。翻页途中换页或新增的 agent 必然伴随 updated_at
+   * 变化并产生实时更新，靠 touched 排除，避免误删。
+   * 被更新的快照取代时只登记条目，不做清理。
+   */
+  const readDirectory = async (
+    snapshotAgents: readonly PaseoAgent[],
+    cursor: string | null,
+  ): Promise<void> => {
+    const generation = ++readGeneration;
+    const read: DirectoryRead = {
+      seen: new Set(snapshotAgents.map((agent) => agent.id)),
+      touched: new Set(),
     };
-    registerEntries(agents);
-
-    first.subscription.subscribe({
-      // snapshot 只包含第一页，不能拿它判断 agent 是否已移除；移除由 kind: "remove" 更新通知
-      snapshot: ({ entries: current }) => {
-        registerEntries(current.map((entry) => entry.agent));
-      },
-      update: (message) => {
-        if (message.type !== "agent_update") return;
-        const update = message.payload;
-        if (update.kind === "upsert") {
-          registerPill(update.agent);
-        } else {
-          removePill(update.agentId);
+    activeRead = read;
+    try {
+      let next = cursor;
+      // 单次 agents.list 不处理传入的 signal；插件卸载后靠这个检查停止继续翻页
+      while (next && !lifetime.signal.aborted) {
+        const page = await client.paseo.agents.list({
+          page: { limit: 200, cursor: next },
+          signal: lifetime.signal,
+        });
+        if (generation !== readGeneration) return;
+        for (const entry of page.entries) {
+          read.seen.add(entry.agent.id);
+          if (!removedAgentIds.has(entry.agent.id)) registerPill(entry.agent);
         }
-      },
-      error: (error) => {
-        if (!lifetime.signal.aborted) {
-          console.error("session-location: agent 列表订阅失败", error);
-        }
-      },
-    });
-  })().catch((error: unknown) => {
-    if (!lifetime.signal.aborted) {
-      console.error("session-location: 订阅 agent 列表失败", error);
+        next = page.pageInfo.hasMore ? (page.pageInfo.nextCursor ?? null) : null;
+      }
+      if (generation !== readGeneration || lifetime.signal.aborted) return;
+      for (const agentId of [...pills.keys()]) {
+        if (read.seen.has(agentId) || read.touched.has(agentId)) continue;
+        // 挡住更早发起、晚返回的翻页结果把它重新注册回来
+        removedAgentIds.add(agentId);
+        removePill(agentId);
+      }
+    } finally {
+      if (readGeneration === generation) activeRead = null;
     }
-  });
+  };
+
+  void client.paseo.agents
+    .list({ subscribe: {}, signal: lifetime.signal })
+    .then(({ subscription }) => {
+      // 先挂订阅再翻页：翻页期间新建的 agent 靠 upsert 补上。
+      // snapshot 只有第一页；每次快照（包括重连）都翻完剩余页并核对注册。
+      subscription.subscribe({
+        snapshot: ({ entries, pageInfo }) => {
+          const agents = entries.map((entry) => entry.agent);
+          registerEntries(agents);
+          void readDirectory(
+            agents,
+            pageInfo.hasMore ? (pageInfo.nextCursor ?? null) : null,
+          ).catch((error: unknown) => {
+            if (!lifetime.signal.aborted) {
+              console.error("session-location: 读取 agent 目录失败", error);
+            }
+          });
+        },
+        update: (message) => {
+          if (message.type !== "agent_update") return;
+          const update = message.payload;
+          if (update.kind === "upsert") {
+            removedAgentIds.delete(update.agent.id);
+            activeRead?.touched.add(update.agent.id);
+            registerPill(update.agent);
+          } else {
+            removedAgentIds.add(update.agentId);
+            activeRead?.touched.add(update.agentId);
+            removePill(update.agentId);
+          }
+        },
+        error: (error) => {
+          if (!lifetime.signal.aborted) {
+            console.error("session-location: agent 列表订阅失败", error);
+          }
+        },
+      });
+    })
+    .catch((error: unknown) => {
+      if (!lifetime.signal.aborted) {
+        console.error("session-location: 订阅 agent 列表失败", error);
+      }
+    });
 
   return () => {
+    releaseFocused();
     lifetime.abort();
     for (const pill of pills.values()) pill.registration.remove();
     pills.clear();
