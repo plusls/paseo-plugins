@@ -116,6 +116,12 @@ interface AgentPill {
   registration: PluginButtonRegistration;
 }
 
+interface FocusedPillSubscription {
+  agentId: string;
+  subscription: PluginSubscriptionHandle;
+  released: boolean;
+}
+
 /**
  * 为目录里的每个 agent 注册 composer pill，只有当前聚焦的 agent 才订阅 usage。
  * 目录按 updated_at 分页（默认 200），先翻完所有页；订阅快照只有第一页，
@@ -123,13 +129,17 @@ interface AgentPill {
  */
 export function contributeHeadroomPills(client: PluginClientContext): () => void {
   const pills = new Map<string, AgentPill>();
+  // 翻页可能比同一 agent 的 remove 事件晚返回；记下移除的 id，挡住旧页数据。
+  // agent id 不会复用，归档后再出现时由 upsert 清除。
+  const removedAgentIds = new Set<string>();
   const lifetime = new AbortController();
-  let focused: { agentId: string; subscription: PluginSubscriptionHandle } | null = null;
+  let focused: FocusedPillSubscription | null = null;
 
   const releaseFocused = () => {
     const current = focused;
     focused = null;
     if (!current) return;
+    current.released = true;
     void current.subscription.release().catch((error: unknown) => {
       if (!lifetime.signal.aborted) {
         console.error(`context-headroom: 释放 agent ${current.agentId} 订阅失败`, error);
@@ -157,7 +167,8 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
           });
         },
         {
-          signal: lifetime.signal,
+          // 不传 signal：SDK 会给每次订阅在插件 lifetime 上挂一个到卸载才移除的 abort 监听，
+          // 反复切换 agent 会越积越多；失焦和插件卸载都由 releaseFocused 负责释放。
           onClosed: ({ error }) => {
             if (!error || lifetime.signal.aborted) return;
             console.error(`context-headroom: agent ${agentId} 订阅关闭`, error);
@@ -167,7 +178,17 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
           },
         },
       );
-      focused = { agentId, subscription };
+      const entry: FocusedPillSubscription = { agentId, subscription, released: false };
+      focused = entry;
+      // daemon 确认前就释放时 ready 会以 "Subscription released" 拒绝，这是正常路径
+      void subscription.ready.catch((error: unknown) => {
+        if (entry.released || lifetime.signal.aborted) return;
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`context-headroom: agent ${agentId} 订阅启动失败`, error);
+        pills
+          .get(agentId)
+          ?.registration.update({ title: `上下文余量不可用：${message}`, label: "不可用" });
+      });
     } catch (error) {
       console.error(`context-headroom: 订阅 agent ${agentId} 失败`, error);
       pills.get(agentId)?.registration.update({ title: "上下文余量不可用", label: "不可用" });
@@ -226,25 +247,57 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
     pills.set(agent.id, { workspaceId, registration });
   };
 
+  const registerEntries = (agents: readonly PaseoAgent[]) => {
+    for (const agent of agents) {
+      if (removedAgentIds.has(agent.id)) continue;
+      registerPill(agent);
+    }
+  };
+
+  const listRemainingPages = async (cursor: string | null): Promise<void> => {
+    let next = cursor;
+    // 单次 agents.list 不处理传入的 signal；插件卸载后靠这个检查停止继续翻页
+    while (next && !lifetime.signal.aborted) {
+      const page = await client.paseo.agents.list({
+        page: { limit: 200, cursor: next },
+        signal: lifetime.signal,
+      });
+      registerEntries(page.entries.map((entry) => entry.agent));
+      next = page.pageInfo.hasMore ? (page.pageInfo.nextCursor ?? null) : null;
+    }
+  };
+
+  let firstSnapshot = true;
+
   void client.paseo.agents
     .list({ subscribe: {}, signal: lifetime.signal })
-    .then(async ({ entries, pageInfo, subscription }) => {
-      const registerEntries = (agents: readonly PaseoAgent[]) => {
-        for (const agent of agents) registerPill(agent);
-      };
-
+    .then(async ({ pageInfo, subscription }) => {
       // 先挂订阅再翻页：翻页期间新建的 agent 靠 upsert 补上。
       // snapshot 只有第一页，不能拿它判断“不在页里就是被移除”，移除只认 remove。
       subscription.subscribe({
-        snapshot: ({ entries: current }) => {
-          registerEntries(current.map((entry) => entry.agent));
+        snapshot: ({ entries, pageInfo: snapshotPageInfo }) => {
+          registerEntries(entries.map((entry) => entry.agent));
+          if (firstSnapshot) {
+            firstSnapshot = false;
+            return;
+          }
+          // 重连后的快照仍然只有第一页；把剩余页补一遍，补上断线期间新增的 agent
+          void listRemainingPages(
+            snapshotPageInfo.hasMore ? (snapshotPageInfo.nextCursor ?? null) : null,
+          ).catch((error: unknown) => {
+            if (!lifetime.signal.aborted) {
+              console.error("context-headroom: 重新读取 agent 目录失败", error);
+            }
+          });
         },
         update: (message) => {
           if (message.type !== "agent_update") return;
           const update = message.payload;
           if (update.kind === "upsert") {
+            removedAgentIds.delete(update.agent.id);
             registerPill(update.agent);
           } else {
+            removedAgentIds.add(update.agentId);
             removePill(update.agentId);
           }
         },
@@ -255,18 +308,9 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
         },
       });
 
-      registerEntries(entries.map((entry) => entry.agent));
-
+      // 首次启动由这里翻完剩余页；首页已经由上面同步执行的 snapshot 回调注册。
       // 列表按 updated_at 排序，翻页期间可能有 agent 换页；重复项由 registerPill 的 Map 去重
-      let cursor = pageInfo.hasMore ? (pageInfo.nextCursor ?? null) : null;
-      while (cursor) {
-        const page = await client.paseo.agents.list({
-          page: { limit: 200, cursor },
-          signal: lifetime.signal,
-        });
-        registerEntries(page.entries.map((entry) => entry.agent));
-        cursor = page.pageInfo.hasMore ? (page.pageInfo.nextCursor ?? null) : null;
-      }
+      await listRemainingPages(pageInfo.hasMore ? (pageInfo.nextCursor ?? null) : null);
     })
     .catch((error: unknown) => {
       if (!lifetime.signal.aborted) {
