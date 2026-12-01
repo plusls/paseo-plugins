@@ -198,6 +198,8 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
       } else {
         blurAgent(agentId);
       }
+      // composer 卸载（关掉 tab、回到 Home）后不会再有渲染来报告失焦，这里主动释放
+      return () => blurAgent(agentId);
     }, [agentId, onScreen]);
     return <Icon name="Gauge" size={props.size} color={props.color} />;
   };
