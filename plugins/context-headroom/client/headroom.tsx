@@ -1,14 +1,16 @@
 import type { PaseoAgent } from "@getpaseo/client";
 import {
+  useComposers,
   useSubscription,
   type PluginButtonContentProps,
+  type PluginButtonIconProps,
   type PluginButtonRegistration,
   type PluginClientContext,
   type PluginHostProps,
   type PluginSubscriptionHandle,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import {
   headroomSubscription,
@@ -66,7 +68,7 @@ function pillLabel(snapshot: HeadroomSnapshot): string {
     case "unavailable":
       return "不可用";
     case "no_usage":
-      // 此时 pill 隐藏，但 Paseo 校验 update 时不允许 label 为空字符串
+      // pill 一直可见：icon 要在 composer 上渲染才能报告焦点，Paseo 也不接受空 label
       return "无数据";
   }
 }
@@ -112,29 +114,92 @@ function pctSourceLabel(threshold: ThresholdInfo): string {
 interface AgentPill {
   workspaceId: string;
   registration: PluginButtonRegistration;
-  subscription: PluginSubscriptionHandle;
 }
 
 /**
- * 为目录里的每个 agent 注册 composer pill。
+ * 为目录里的每个 agent 注册 composer pill，只有当前聚焦的 agent 才订阅 usage。
  * 目录按 updated_at 分页（默认 200），先翻完所有页；订阅快照只有第一页，
  * 只用来补注册，移除只能依赖 remove 事件。
- * usage 数值由插件订阅按 agent 推送。
  */
 export function contributeHeadroomPills(client: PluginClientContext): () => void {
   const pills = new Map<string, AgentPill>();
   const lifetime = new AbortController();
+  let focused: { agentId: string; subscription: PluginSubscriptionHandle } | null = null;
+
+  const releaseFocused = () => {
+    const current = focused;
+    focused = null;
+    if (!current) return;
+    void current.subscription.release().catch((error: unknown) => {
+      if (!lifetime.signal.aborted) {
+        console.error(`context-headroom: 释放 agent ${current.agentId} 订阅失败`, error);
+      }
+    });
+  };
+
+  const blurAgent = (agentId: string) => {
+    if (focused?.agentId !== agentId) return;
+    releaseFocused();
+  };
+
+  const focusAgent = (agentId: string) => {
+    if (focused?.agentId === agentId) return;
+    releaseFocused();
+    if (lifetime.signal.aborted || !pills.has(agentId)) return;
+    try {
+      const subscription = client.subscribe(
+        headroomSubscription,
+        { agentId },
+        (snapshot) => {
+          pills.get(agentId)?.registration.update({
+            title: pillTitle(snapshot),
+            label: pillLabel(snapshot),
+          });
+        },
+        {
+          signal: lifetime.signal,
+          onClosed: ({ error }) => {
+            if (!error || lifetime.signal.aborted) return;
+            console.error(`context-headroom: agent ${agentId} 订阅关闭`, error);
+            pills
+              .get(agentId)
+              ?.registration.update({ title: `上下文余量不可用：${error.message}`, label: "不可用" });
+          },
+        },
+      );
+      focused = { agentId, subscription };
+    } catch (error) {
+      console.error(`context-headroom: 订阅 agent ${agentId} 失败`, error);
+      pills.get(agentId)?.registration.update({ title: "上下文余量不可用", label: "不可用" });
+    }
+  };
 
   const removePill = (agentId: string) => {
     const pill = pills.get(agentId);
     if (!pill) return;
     pills.delete(agentId);
     pill.registration.remove();
-    void pill.subscription.release().catch((error: unknown) => {
-      if (!lifetime.signal.aborted) {
-        console.error(`context-headroom: 释放 agent ${agentId} 订阅失败`, error);
+    blurAgent(agentId);
+  };
+
+  /**
+   * icon 只在该 agent 的 composer 上渲染；用 composer 对象引用判断它是不是当前聚焦的那一个。
+   * SDK 约定 `{ focused: true }` 和 `{ agentId }` 解析到同一个 PluginComposer，host 按 composer state 缓存。
+   * pill 必须保持 visible，否则 icon 不渲染，就再也没有东西能报告焦点。
+   */
+  const HeadroomPillIcon = (props: PluginButtonIconProps) => {
+    const agentId = props.context === "agent" ? props.agentId : "";
+    const focusedComposer = useComposers({ focused: true })[0] ?? null;
+    const ownComposer = useComposers({ agentId })[0] ?? null;
+    const onScreen = focusedComposer !== null && focusedComposer === ownComposer;
+    useEffect(() => {
+      if (onScreen) {
+        focusAgent(agentId);
+      } else {
+        blurAgent(agentId);
       }
-    });
+    }, [agentId, onScreen]);
+    return <Icon name="Gauge" size={props.size} color={props.color} />;
   };
 
   const registerPill = (agent: PaseoAgent) => {
@@ -150,42 +215,13 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
       agentId: agent.id,
       button: {
         title: "上下文余量",
-        icon: "Gauge",
+        icon: HeadroomPillIcon,
         label: "加载中",
-        // 没有 usage 的 agent 不占用 composer 空间
-        visible: false,
         behavior: { kind: "popover", Content: HeadroomPopover },
       },
     });
 
-    let subscription: PluginSubscriptionHandle;
-    try {
-      subscription = client.subscribe(
-        headroomSubscription,
-        { agentId: agent.id },
-        (snapshot) => {
-          registration.update({
-            title: pillTitle(snapshot),
-            label: pillLabel(snapshot),
-            visible: snapshot.status !== "no_usage",
-          });
-        },
-        {
-          signal: lifetime.signal,
-          onClosed: ({ error }) => {
-            if (!error || lifetime.signal.aborted) return;
-            console.error(`context-headroom: agent ${agent.id} 订阅关闭`, error);
-            registration.update({ title: `上下文余量不可用：${error.message}`, label: "不可用", visible: true });
-          },
-        },
-      );
-    } catch (error) {
-      registration.remove();
-      console.error(`context-headroom: 订阅 agent ${agent.id} 失败`, error);
-      return;
-    }
-
-    pills.set(agent.id, { workspaceId, registration, subscription });
+    pills.set(agent.id, { workspaceId, registration });
   };
 
   void client.paseo.agents
@@ -237,6 +273,7 @@ export function contributeHeadroomPills(client: PluginClientContext): () => void
     });
 
   return () => {
+    releaseFocused();
     lifetime.abort();
     for (const pill of pills.values()) pill.registration.remove();
     pills.clear();
