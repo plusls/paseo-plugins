@@ -12,8 +12,8 @@ const usageSchema = z.object({
   outputTokens: z.number().nonnegative().nullable(),
 });
 
-// 出错时 usage 可能只拿到一部分字段，用于在 popover 里展示原始信息
-const partialUsageSchema = z.object({
+// Paseo 原始 usage 可能缺字段：出错时用于展示原始信息；transcript 恢复路径没有原始 used
+const nullableUsageSchema = z.object({
   contextWindowUsedTokens: z.number().nonnegative().nullable(),
   contextWindowMaxTokens: z.number().positive().nullable(),
   outputTokens: z.number().nonnegative().nullable(),
@@ -40,7 +40,8 @@ const baseShape = {
 const claudeSnapshotSchema = z.object({
   ...baseShape,
   status: z.literal("claude"),
-  usage: usageSchema.extend({ contextWindowMaxTokens: z.number().positive() }),
+  // 自定义模型首轮里 Paseo 可能只报告 used、还没报告窗口大小；transcript 恢复路径也没有原始 used
+  usage: nullableUsageSchema,
   // statusline 口径：input_tokens + cache_creation_input_tokens + cache_read_input_tokens
   used: z.number().nonnegative(),
   // transcript 不可用或与 Paseo usage 不一致时，used 退化为包含输出的原始值
@@ -67,7 +68,7 @@ const noUsageSnapshotSchema = z.object({
 const unavailableSnapshotSchema = z.object({
   ...baseShape,
   status: z.literal("unavailable"),
-  usage: partialUsageSchema.nullable(),
+  usage: nullableUsageSchema.nullable(),
   error: z.string(),
 });
 

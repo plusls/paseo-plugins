@@ -7,6 +7,9 @@ import { join } from "node:path";
  * input_tokens + cache_creation_input_tokens + cache_read_input_tokens
  * 就是 statusline 的 total_input_tokens 口径。
  *
+ * 压缩刚结束、下一轮还没产生 assistant 时，改用 compact_boundary 的
+ * compactMetadata.postTokens；它和 Paseo 在压缩完成时上报的 used 同源。
+ *
  * Paseo 的 lastUsage.outputTokens 在 turn_completed 后是结果消息里的累计值，
  * 不是最后一条消息的输出，不能直接拿来做减法：在 Paseo 0.17.1 下实测，
  * contextWindowUsedTokens - lastUsage.outputTokens 算出的 used 比 statusline 的
@@ -14,12 +17,25 @@ import { join } from "node:path";
  * 要先用真实 transcript 里最后一条主链 assistant 的 usage 重新对比。
  * 因此这里只读取 usage 字段，不读取、不记录消息正文。
  */
-export interface TranscriptUsage {
+export interface AssistantTranscriptUsage {
+  kind: "assistant";
   inputTokens: number;
   cacheCreationInputTokens: number;
   cacheReadInputTokens: number;
   outputTokens: number;
 }
+
+/**
+ * 压缩后的 token 数由 compact_boundary 的 compactMetadata.postTokens 给出。
+ * 压缩刚结束、下一轮还没写 assistant 时，只能靠它得到压缩后的真实用量，
+ * 不能用压缩前最后一条 assistant 的 usage。
+ */
+export interface CompactionTranscriptUsage {
+  kind: "compaction";
+  postTokens: number;
+}
+
+export type TranscriptUsage = AssistantTranscriptUsage | CompactionTranscriptUsage;
 
 const PROJECTS_DIR = join(homedir(), ".claude", "projects");
 const INITIAL_TAIL_BYTES = 64 * 1024;
@@ -36,7 +52,7 @@ function nonNegativeNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function parseAssistantUsage(line: string): TranscriptUsage | null {
+function parseAssistantUsage(line: string): AssistantTranscriptUsage | null {
   if (!line.includes('"assistant"')) return null;
   let entry: unknown;
   try {
@@ -58,7 +74,37 @@ function parseAssistantUsage(line: string): TranscriptUsage | null {
   if (inputTokens + cacheCreationInputTokens + cacheReadInputTokens + outputTokens <= 0) {
     return null;
   }
-  return { inputTokens, cacheCreationInputTokens, cacheReadInputTokens, outputTokens };
+  return { kind: "assistant", inputTokens, cacheCreationInputTokens, cacheReadInputTokens, outputTokens };
+}
+
+/**
+ * 认出一行 compact_boundary。matched 表示这确实是压缩边界，即使 postTokens 不可用；
+ * 调用方在 matched 时不能再往前找压缩前的 assistant usage。
+ */
+function parseCompactionUsage(line: string): {
+  matched: boolean;
+  usage: CompactionTranscriptUsage | null;
+} {
+  if (!line.includes('"compact_boundary"')) return { matched: false, usage: null };
+  let entry: unknown;
+  try {
+    entry = JSON.parse(line);
+  } catch {
+    return { matched: false, usage: null };
+  }
+  if (!isRecord(entry) || entry.type !== "system" || entry.subtype !== "compact_boundary") {
+    return { matched: false, usage: null };
+  }
+  // 只看主链的压缩边界，和 assistant 的过滤保持一致
+  if (entry.isSidechain === true) return { matched: false, usage: null };
+  const compactMetadata = isRecord(entry.compactMetadata) ? entry.compactMetadata : null;
+  const postTokens = compactMetadata
+    ? nonNegativeNumber(compactMetadata.postTokens)
+    : null;
+  return {
+    matched: true,
+    usage: postTokens === null ? null : { kind: "compaction", postTokens },
+  };
 }
 
 async function findTranscriptPath(sessionId: string): Promise<string | null> {
@@ -120,6 +166,10 @@ function findUsageInTail(text: string, atStart: boolean): TranscriptUsage | null
   for (let index = lines.length - 1; index >= firstIndex; index -= 1) {
     const line = lines[index];
     if (!line) continue;
+    // 压缩边界一定晚于压缩前的 assistant；遇到边界后只能相信 postTokens，
+    // 不能再往前读到压缩前的用量
+    const compaction = parseCompactionUsage(line);
+    if (compaction.matched) return compaction.usage;
     const usage = parseAssistantUsage(line);
     if (usage) return usage;
   }

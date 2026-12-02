@@ -58,9 +58,13 @@ function formatTime(iso: string): string {
 
 function pillLabel(snapshot: HeadroomSnapshot): string {
   switch (snapshot.status) {
-    case "claude":
+    case "claude": {
       if (snapshot.remaining < 0) return `超过 ${formatCompact(-snapshot.remaining)}`;
-      return `${Math.round(snapshot.usedPct)}% · ${formatCompact(snapshot.remaining)}`;
+      const remaining = formatCompact(snapshot.remaining);
+      // 窗口未知时阈值可能被自动压缩窗口抬高，剩余量只是上界
+      const value = snapshot.usage.contextWindowMaxTokens === null ? `≤${remaining}` : remaining;
+      return `${Math.round(snapshot.usedPct)}% · ${value}`;
+    }
     case "raw":
       return `${formatCompact(snapshot.usage.contextWindowUsedTokens)} / ${formatCompact(
         snapshot.usage.contextWindowMaxTokens,
@@ -75,15 +79,20 @@ function pillLabel(snapshot: HeadroomSnapshot): string {
 
 function pillTitle(snapshot: HeadroomSnapshot): string {
   switch (snapshot.status) {
-    case "claude":
+    case "claude": {
+      const windowNote =
+        snapshot.usage.contextWindowMaxTokens === null
+          ? "；窗口未知，阈值按自动压缩窗口计算，可能高于按模型窗口截断的值"
+          : "";
       if (snapshot.remaining < 0) {
         return `上下文余量：已用 ${formatPercent(snapshot.usedPct)}，已超过压缩阈值 ${formatInteger(
           -snapshot.remaining,
-        )} tokens`;
+        )} tokens${windowNote}`;
       }
       return `上下文余量：已用 ${formatPercent(snapshot.usedPct)}，剩余 ${formatInteger(
         snapshot.remaining,
-      )} tokens`;
+      )} tokens${windowNote}`;
+    }
     case "raw":
       return `上下文余量：原始窗口已用 ${formatPercent(snapshot.usedPct)}，压缩阈值未知`;
     case "unavailable":
@@ -524,17 +533,32 @@ function AgentHeadroomPopover({
           已超过压缩阈值 {formatInteger(-snapshot.remaining)} tokens
         </Text>
       ) : (
-        <Text style={styles.detail}>剩余 {formatInteger(snapshot.remaining)} tokens</Text>
+        <Text style={styles.detail}>
+          剩余{snapshot.usage.contextWindowMaxTokens === null ? " ≤" : " "}
+          {formatInteger(snapshot.remaining)} tokens
+        </Text>
       )}
-      <Text style={styles.detail}>
-        窗口 {formatInteger(snapshot.usage.contextWindowMaxTokens)} tokens
-      </Text>
-      <Text style={styles.detail}>
-        阈值 {formatInteger(snapshot.threshold.value)} = min(
-        {formatInteger(snapshot.threshold.autoWindow)},{" "}
-        {formatInteger(snapshot.usage.contextWindowMaxTokens)}) ×{" "}
-        {formatPercentValue(snapshot.threshold.pct)}%
-      </Text>
+      {snapshot.usage.contextWindowMaxTokens === null ? (
+        <Text style={styles.detail}>窗口未知：Paseo 尚未报告 context window</Text>
+      ) : (
+        <Text style={styles.detail}>
+          窗口 {formatInteger(snapshot.usage.contextWindowMaxTokens)} tokens
+        </Text>
+      )}
+      {snapshot.usage.contextWindowMaxTokens === null ? (
+        <Text style={styles.detail}>
+          阈值 {formatInteger(snapshot.threshold.value)} = 自动压缩窗口{" "}
+          {formatInteger(snapshot.threshold.autoWindow)} ×{" "}
+          {formatPercentValue(snapshot.threshold.pct)}%
+        </Text>
+      ) : (
+        <Text style={styles.detail}>
+          阈值 {formatInteger(snapshot.threshold.value)} = min(
+          {formatInteger(snapshot.threshold.autoWindow)},{" "}
+          {formatInteger(snapshot.usage.contextWindowMaxTokens)}) ×{" "}
+          {formatPercentValue(snapshot.threshold.pct)}%
+        </Text>
+      )}
       <Text style={styles.detail}>窗口来源：{autoSourceLabel(snapshot.threshold)}</Text>
       <Text style={styles.detail}>百分比：{pctSourceLabel(snapshot.threshold)}</Text>
       {snapshot.includesOutput ? (

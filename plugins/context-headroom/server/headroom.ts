@@ -7,8 +7,8 @@ import {
   type HeadroomSnapshot,
   type ThresholdInfo,
 } from "../shared/headroom";
-import { readThresholdSettings } from "./settings";
-import { readLastAssistantUsage } from "./transcript";
+import { readThresholdSettings, type ThresholdSettings } from "./settings";
+import { readLastAssistantUsage, type TranscriptUsage } from "./transcript";
 
 const DEFAULT_AUTOCOMPACT_PCT = 95;
 
@@ -24,16 +24,89 @@ function positiveNumber(value: number | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
-function unavailable(
-  base: { agentId: string; provider: string; cwd: string; observedAt: string },
-  usage: {
-    contextWindowUsedTokens: number | null;
-    contextWindowMaxTokens: number | null;
-    outputTokens: number | null;
-  },
-  error: string,
-): HeadroomSnapshot {
+interface SnapshotBase {
+  agentId: string;
+  provider: string;
+  cwd: string;
+  observedAt: string;
+}
+
+interface UsageFields {
+  contextWindowUsedTokens: number | null;
+  contextWindowMaxTokens: number | null;
+  outputTokens: number | null;
+}
+
+function unavailable(base: SnapshotBase, usage: UsageFields, error: string): HeadroomSnapshot {
   return { ...base, status: "unavailable", usage, error };
+}
+
+function inputOnlyTokens(usage: TranscriptUsage): number {
+  if (usage.kind === "compaction") return usage.postTokens;
+  return usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheReadInputTokens;
+}
+
+function requestTokens(usage: TranscriptUsage): number {
+  if (usage.kind === "compaction") return usage.postTokens;
+  return inputOnlyTokens(usage) + usage.outputTokens;
+}
+
+/**
+ * 按 statusline 口径计算压缩阈值。Paseo 还没报告窗口时无法取 min，只能按自动压缩窗口计算；
+ * 如果模型真实窗口比自动压缩窗口小，这样算出的阈值偏高，剩余量只是上界。
+ */
+function resolveThreshold(
+  settings: ThresholdSettings,
+  maxTokens: number | null,
+): { threshold: ThresholdInfo } | { error: string } {
+  const autoWindow = settings.autoWindow?.value ?? maxTokens;
+  if (autoWindow === null) {
+    return {
+      error: "Paseo 未报告 context window，settings 也没有设置 CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    };
+  }
+  const pct = settings.pct?.value ?? DEFAULT_AUTOCOMPACT_PCT;
+  const effectiveWindow = maxTokens === null ? autoWindow : Math.min(autoWindow, maxTokens);
+  const value = Math.floor((effectiveWindow * pct) / 100);
+  if (value <= 0) return { error: "压缩阈值计算结果为 0" };
+  return {
+    threshold: {
+      value,
+      autoWindow,
+      autoSource: settings.autoWindow ? "settings" : "window",
+      autoFile: settings.autoWindow?.file ?? null,
+      pct,
+      pctSource: settings.pct ? "settings" : "default",
+      pctFile: settings.pct?.file ?? null,
+    },
+  };
+}
+
+async function buildClaudeSnapshot(
+  base: SnapshotBase,
+  cwd: string,
+  usage: UsageFields,
+  used: number,
+  includesOutput: boolean,
+): Promise<HeadroomSnapshot> {
+  let settings;
+  try {
+    settings = await readThresholdSettings(cwd);
+  } catch (error) {
+    return unavailable(base, usage, errorMessage(error));
+  }
+  const resolved = resolveThreshold(settings, usage.contextWindowMaxTokens);
+  if ("error" in resolved) return unavailable(base, usage, resolved.error);
+  return {
+    ...base,
+    status: "claude",
+    usage,
+    used,
+    includesOutput,
+    threshold: resolved.threshold,
+    remaining: resolved.threshold.value - used,
+    usedPct: (used * 100) / resolved.threshold.value,
+  };
 }
 
 /**
@@ -47,9 +120,26 @@ export async function buildSnapshot(agent: PaseoAgent): Promise<HeadroomSnapshot
     cwd: agent.cwd,
     observedAt: new Date().toISOString(),
   };
+  const claudeProvider = isClaudeProvider(agent.provider);
+  const transcriptUsage = claudeProvider
+    ? await readLastAssistantUsage(agent.persistence?.sessionId)
+    : null;
 
   const lastUsage = agent.lastUsage;
-  if (!lastUsage) return { ...base, status: "no_usage" };
+  if (!lastUsage) {
+    if (!transcriptUsage) return { ...base, status: "no_usage" };
+
+    // Paseo 重启或 agent 卸载后不保留 lastUsage，但 transcript 里还有压缩后的 token 数
+    // 或最后一条主链 assistant 的 usage，可以恢复 statusline 口径的 used。
+    // usage 字段描述 Paseo 原始 usage，恢复值不属于它，因此保持 null。
+    return buildClaudeSnapshot(
+      base,
+      agent.cwd,
+      { contextWindowUsedTokens: null, contextWindowMaxTokens: null, outputTokens: null },
+      inputOnlyTokens(transcriptUsage),
+      false,
+    );
+  }
 
   const usedRaw = nonNegativeNumber(lastUsage.contextWindowUsedTokens);
   const maxTokens = positiveNumber(lastUsage.contextWindowMaxTokens);
@@ -63,16 +153,16 @@ export async function buildSnapshot(agent: PaseoAgent): Promise<HeadroomSnapshot
   if (usedRaw === null) {
     return unavailable(base, rawUsage, "Paseo 未提供有效的 contextWindowUsedTokens");
   }
-  if (maxTokens === null) {
-    return unavailable(base, rawUsage, "Paseo 未提供有效的 contextWindowMaxTokens");
-  }
   const usage = {
     contextWindowUsedTokens: usedRaw,
     contextWindowMaxTokens: maxTokens,
     outputTokens,
   };
 
-  if (!isClaudeProvider(agent.provider)) {
+  if (!claudeProvider) {
+    if (maxTokens === null) {
+      return unavailable(base, usage, "Paseo 未提供有效的 contextWindowMaxTokens");
+    }
     // 非 Claude provider 不猜压缩阈值，只按 Paseo 的原始窗口口径展示
     return {
       ...base,
@@ -84,20 +174,13 @@ export async function buildSnapshot(agent: PaseoAgent): Promise<HeadroomSnapshot
   }
 
   // statusline 的 total_input_tokens 是 input-only，Paseo 的 contextWindowUsedTokens 含 output。
-  // 先尝试用 transcript 最后一条主链 assistant 的 usage 按 statusline 口径精确计算：
-  // 它的 input + cache_creation + cache_read + output 应正好等于 contextWindowUsedTokens。
+  // 先尝试用 transcript 的用量按 statusline 口径精确计算：
+  // assistant 是 input + cache_creation + cache_read + output，压缩边界是 postTokens，
+  // 两者都应正好等于 contextWindowUsedTokens。
   let used: number | null = null;
   let includesOutput = false;
-  const transcriptUsage = await readLastAssistantUsage(agent.persistence?.sessionId);
-  if (transcriptUsage) {
-    const inputOnly =
-      transcriptUsage.inputTokens +
-      transcriptUsage.cacheCreationInputTokens +
-      transcriptUsage.cacheReadInputTokens;
-    const withOutput = inputOnly + transcriptUsage.outputTokens;
-    if (withOutput === usedRaw) {
-      used = inputOnly;
-    }
+  if (transcriptUsage && requestTokens(transcriptUsage) === usedRaw) {
+    used = inputOnlyTokens(transcriptUsage);
   }
 
   if (used === null) {
@@ -107,41 +190,7 @@ export async function buildSnapshot(agent: PaseoAgent): Promise<HeadroomSnapshot
     includesOutput = true;
   }
 
-  let settings;
-  try {
-    settings = await readThresholdSettings(agent.cwd);
-  } catch (error) {
-    return unavailable(base, usage, errorMessage(error));
-  }
-
-  const autoWindow = settings.autoWindow?.value ?? maxTokens;
-  const pct = settings.pct?.value ?? DEFAULT_AUTOCOMPACT_PCT;
-  // 与 statusline 一致：min(压缩窗口, context window)，乘百分比后截断
-  const thresholdValue = Math.floor((Math.min(autoWindow, maxTokens) * pct) / 100);
-  if (thresholdValue <= 0) {
-    return unavailable(base, usage, "压缩阈值计算结果为 0");
-  }
-
-  const threshold: ThresholdInfo = {
-    value: thresholdValue,
-    autoWindow,
-    autoSource: settings.autoWindow ? "settings" : "window",
-    autoFile: settings.autoWindow?.file ?? null,
-    pct,
-    pctSource: settings.pct ? "settings" : "default",
-    pctFile: settings.pct?.file ?? null,
-  };
-
-  return {
-    ...base,
-    status: "claude",
-    usage: { ...usage, contextWindowMaxTokens: maxTokens },
-    used,
-    includesOutput,
-    threshold,
-    remaining: thresholdValue - used,
-    usedPct: (used * 100) / thresholdValue,
-  };
+  return buildClaudeSnapshot(base, agent.cwd, usage, used, includesOutput);
 }
 
 type HeadroomSubscriptionInput = SubscriptionInput<typeof headroomSubscription>;
