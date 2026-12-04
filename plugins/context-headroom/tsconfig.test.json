@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "noCheck": true,
+    "rootDir": ".",
+    "outDir": "test/.build",
+    "noEmit": false
+  },
+  "include": ["server/dsh.ts"]
+}

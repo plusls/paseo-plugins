@@ -20,6 +20,16 @@ import {
 
 const PILL_ID = "headroom";
 
+type ClaudeThreshold = Extract<ThresholdInfo, { kind: "claude" }>;
+type DshThreshold = Extract<ThresholdInfo, { kind: "dsh" }>;
+type ThresholdSnapshot = Extract<HeadroomSnapshot, { status: "threshold" }>;
+
+function isUpperBound(snapshot: ThresholdSnapshot): boolean {
+  return snapshot.threshold.kind === "claude"
+    ? snapshot.usage.contextWindowMaxTokens === null
+    : snapshot.threshold.outputSource === "unknown";
+}
+
 function formatInteger(value: number): string {
   const rounded = Math.round(value);
   const sign = rounded < 0 ? "-" : "";
@@ -58,11 +68,16 @@ function formatTime(iso: string): string {
 
 function pillLabel(snapshot: HeadroomSnapshot): string {
   switch (snapshot.status) {
-    case "claude": {
-      if (snapshot.remaining < 0) return `超过 ${formatCompact(-snapshot.remaining)}`;
+    case "threshold": {
+      // Claude 窗口未知或 DSH 输出预留未知时，阈值可能偏高，剩余量只是上界
+      const upperBound = isUpperBound(snapshot);
+      if (snapshot.remaining < 0) {
+        return upperBound
+          ? `超过 ≥${formatCompact(-snapshot.remaining)}`
+          : `超过 ${formatCompact(-snapshot.remaining)}`;
+      }
       const remaining = formatCompact(snapshot.remaining);
-      // 窗口未知时阈值可能被自动压缩窗口抬高，剩余量只是上界
-      const value = snapshot.usage.contextWindowMaxTokens === null ? `≤${remaining}` : remaining;
+      const value = upperBound ? `≤${remaining}` : remaining;
       return `${Math.round(snapshot.usedPct)}% · ${value}`;
     }
     case "raw":
@@ -79,19 +94,30 @@ function pillLabel(snapshot: HeadroomSnapshot): string {
 
 function pillTitle(snapshot: HeadroomSnapshot): string {
   switch (snapshot.status) {
-    case "claude": {
-      const windowNote =
+    case "threshold": {
+      const notes: string[] = [];
+      const upperBound = isUpperBound(snapshot);
+      if (
+        snapshot.threshold.kind === "claude" &&
         snapshot.usage.contextWindowMaxTokens === null
-          ? "；窗口未知，阈值按自动压缩窗口计算，可能高于按模型窗口截断的值"
-          : "";
+      ) {
+        notes.push("窗口未知，阈值按自动压缩窗口计算，可能高于按模型窗口截断的值");
+      }
+      if (
+        snapshot.threshold.kind === "dsh" &&
+        snapshot.threshold.outputSource === "unknown"
+      ) {
+        notes.push("DSH 输出预留未知，阈值按 0 计算，只是上界");
+      }
+      const note = notes.length === 0 ? "" : `；${notes.join("；")}`;
       if (snapshot.remaining < 0) {
-        return `上下文余量：已用 ${formatPercent(snapshot.usedPct)}，已超过压缩阈值 ${formatInteger(
+        return `上下文余量：已用 ${formatPercent(snapshot.usedPct)}，已超过压缩阈值 ${upperBound ? "至少 " : ""}${formatInteger(
           -snapshot.remaining,
-        )} tokens${windowNote}`;
+        )} tokens${note}`;
       }
       return `上下文余量：已用 ${formatPercent(snapshot.usedPct)}，剩余 ${formatInteger(
         snapshot.remaining,
-      )} tokens${windowNote}`;
+      )} tokens${note}`;
     }
     case "raw":
       return `上下文余量：原始窗口已用 ${formatPercent(snapshot.usedPct)}，压缩阈值未知`;
@@ -102,7 +128,7 @@ function pillTitle(snapshot: HeadroomSnapshot): string {
   }
 }
 
-function autoSourceLabel(threshold: ThresholdInfo): string {
+function autoSourceLabel(threshold: ClaudeThreshold): string {
   if (threshold.autoSource === "settings") {
     return `CLAUDE_CODE_AUTO_COMPACT_WINDOW=${formatInteger(
       threshold.autoWindow,
@@ -111,13 +137,35 @@ function autoSourceLabel(threshold: ThresholdInfo): string {
   return `context window=${formatInteger(threshold.autoWindow)}`;
 }
 
-function pctSourceLabel(threshold: ThresholdInfo): string {
+function pctSourceLabel(threshold: ClaudeThreshold): string {
   if (threshold.pctSource === "settings") {
     return `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=${formatPercentValue(threshold.pct)}%（${
       threshold.pctFile
     }）`;
   }
   return `${formatPercentValue(threshold.pct)}%（默认）`;
+}
+
+function dshRatioSourceLabel(threshold: DshThreshold): string {
+  return threshold.ratioSource === "settings" && threshold.ratioFile !== null
+    ? `${formatPercentValue(threshold.ratio * 100)}%（${threshold.ratioFile}）`
+    : `${formatPercentValue(threshold.ratio * 100)}%（DSH 默认）`;
+}
+
+function dshHeadroomSourceLabel(threshold: DshThreshold): string {
+  return threshold.headroomSource === "settings" && threshold.headroomFile !== null
+    ? `${formatInteger(threshold.headroomTokens)}（${threshold.headroomFile}）`
+    : `${formatInteger(threshold.headroomTokens)}（DSH 默认）`;
+}
+
+function dshOutputSourceLabel(threshold: DshThreshold): string {
+  if (threshold.outputSource === "settings" && threshold.outputFile !== null) {
+    return `${formatInteger(threshold.outputTokens)}（${threshold.outputFile}）`;
+  }
+  if (threshold.outputSource === "adapter-default") {
+    return `${formatInteger(threshold.outputTokens)}（DSH 适配器默认）`;
+  }
+  return "未知（按 0 计算，阈值是上限）";
 }
 
 interface AgentPill {
@@ -510,7 +558,7 @@ function AgentHeadroomPopover({
           </Text>
         )}
         <Text style={styles.warning}>
-          压缩阈值未知：当前只精确支持 Claude Code provider
+          压缩阈值未知：当前只支持 Claude Code 和 DSH provider
         </Text>
         <Text style={styles.detail}>provider {snapshot.provider}</Text>
         <Text style={styles.detail}>更新于 {formatTime(snapshot.observedAt)}</Text>
@@ -518,49 +566,85 @@ function AgentHeadroomPopover({
     );
   }
 
+  const threshold = snapshot.threshold;
+  const windowTokens = snapshot.usage.contextWindowMaxTokens;
+  const upperBound = isUpperBound(snapshot);
+
   return (
     <View style={styles.container}>
       {header}
       <View style={styles.row}>
         <Text style={styles.amount}>
-          {formatInteger(snapshot.used)} / {formatInteger(snapshot.threshold.value)}
+          {formatInteger(snapshot.used)} / {formatInteger(threshold.value)}
         </Text>
         <Text style={styles.detail}>{formatPercent(snapshot.usedPct)}</Text>
       </View>
       <Meter percent={snapshot.usedPct} width={meterWidth} theme={theme} />
       {snapshot.remaining < 0 ? (
         <Text style={styles.error}>
-          已超过压缩阈值 {formatInteger(-snapshot.remaining)} tokens
+          已超过压缩阈值 {upperBound ? "至少 " : ""}
+          {formatInteger(-snapshot.remaining)} tokens
         </Text>
       ) : (
         <Text style={styles.detail}>
-          剩余{snapshot.usage.contextWindowMaxTokens === null ? " ≤" : " "}
+          剩余{upperBound ? " ≤" : " "}
           {formatInteger(snapshot.remaining)} tokens
         </Text>
       )}
-      {snapshot.usage.contextWindowMaxTokens === null ? (
+      {threshold.kind === "dsh" && threshold.contextWindowSource === "profile" ? (
+        <Text style={styles.detail}>
+          窗口 {formatInteger(threshold.contextWindow)} tokens（DSH 配置）
+        </Text>
+      ) : windowTokens === null ? (
         <Text style={styles.detail}>窗口未知：Paseo 尚未报告 context window</Text>
       ) : (
         <Text style={styles.detail}>
-          窗口 {formatInteger(snapshot.usage.contextWindowMaxTokens)} tokens
+          窗口 {formatInteger(windowTokens)} tokens
         </Text>
       )}
-      {snapshot.usage.contextWindowMaxTokens === null ? (
-        <Text style={styles.detail}>
-          阈值 {formatInteger(snapshot.threshold.value)} = 自动压缩窗口{" "}
-          {formatInteger(snapshot.threshold.autoWindow)} ×{" "}
-          {formatPercentValue(snapshot.threshold.pct)}%
-        </Text>
+      {threshold.kind === "claude" ? (
+        <>
+          {windowTokens === null ? (
+            <Text style={styles.detail}>
+              阈值 {formatInteger(threshold.value)} = 自动压缩窗口{" "}
+              {formatInteger(threshold.autoWindow)} ×{" "}
+              {formatPercentValue(threshold.pct)}%
+            </Text>
+          ) : (
+            <Text style={styles.detail}>
+              阈值 {formatInteger(threshold.value)} = min(
+              {formatInteger(threshold.autoWindow)},{" "}
+              {formatInteger(windowTokens)}) ×{" "}
+              {formatPercentValue(threshold.pct)}%
+            </Text>
+          )}
+          <Text style={styles.detail}>窗口来源：{autoSourceLabel(threshold)}</Text>
+          <Text style={styles.detail}>百分比：{pctSourceLabel(threshold)}</Text>
+        </>
       ) : (
-        <Text style={styles.detail}>
-          阈值 {formatInteger(snapshot.threshold.value)} = min(
-          {formatInteger(snapshot.threshold.autoWindow)},{" "}
-          {formatInteger(snapshot.usage.contextWindowMaxTokens)}) ×{" "}
-          {formatPercentValue(snapshot.threshold.pct)}%
-        </Text>
+        <>
+          <Text style={styles.detail}>
+            阈值 {formatInteger(threshold.value)} = min(
+            {formatInteger(threshold.contextWindow)} ×{" "}
+            {formatPercentValue(threshold.ratio * 100)}%,{" "}
+            {formatInteger(threshold.contextWindow)} -{" "}
+            {formatInteger(threshold.outputTokens)} -{" "}
+            {formatInteger(threshold.headroomTokens)})
+          </Text>
+          <Text style={styles.detail}>
+            压缩比例：{dshRatioSourceLabel(threshold)}
+          </Text>
+          <Text style={styles.detail}>
+            输出预留：{dshOutputSourceLabel(threshold)}
+          </Text>
+          <Text style={styles.detail}>
+            压缩余量：{dshHeadroomSourceLabel(threshold)}
+          </Text>
+          {threshold.modelPolicy !== null ? (
+            <Text style={styles.detail}>模型策略：{threshold.modelPolicy}</Text>
+          ) : null}
+        </>
       )}
-      <Text style={styles.detail}>窗口来源：{autoSourceLabel(snapshot.threshold)}</Text>
-      <Text style={styles.detail}>百分比：{pctSourceLabel(snapshot.threshold)}</Text>
       {snapshot.includesOutput ? (
         <Text style={styles.warning}>已用 token 包含输出（未能精确扣除）</Text>
       ) : null}

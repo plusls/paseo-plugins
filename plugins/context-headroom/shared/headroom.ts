@@ -19,7 +19,8 @@ const nullableUsageSchema = z.object({
   outputTokens: z.number().nonnegative().nullable(),
 });
 
-const thresholdSchema = z.object({
+const claudeThresholdSchema = z.object({
+  kind: z.literal("claude"),
   value: z.number().positive(),
   // 压缩窗口的原始值与来源：settings 文件里的值，或 context window 本身
   autoWindow: z.number().positive(),
@@ -30,6 +31,29 @@ const thresholdSchema = z.object({
   pctFile: z.string().nullable(),
 });
 
+const dshThresholdSchema = z.object({
+  kind: z.literal("dsh"),
+  value: z.number().positive(),
+  contextWindow: z.number().positive(),
+  contextWindowSource: z.enum(["paseo", "profile"]),
+  contextWindowFile: z.string().nullable(),
+  ratio: z.number().positive(),
+  ratioSource: z.enum(["settings", "default"]),
+  ratioFile: z.string().nullable(),
+  headroomTokens: z.number().nonnegative(),
+  headroomSource: z.enum(["settings", "default"]),
+  headroomFile: z.string().nullable(),
+  outputTokens: z.number().nonnegative(),
+  outputSource: z.enum(["settings", "adapter-default", "unknown"]),
+  outputFile: z.string().nullable(),
+  modelPolicy: z.string().nullable(),
+});
+
+const thresholdSchema = z.discriminatedUnion("kind", [
+  claudeThresholdSchema,
+  dshThresholdSchema,
+]);
+
 const baseShape = {
   agentId: z.string(),
   provider: z.string(),
@@ -37,14 +61,15 @@ const baseShape = {
   observedAt: z.string(),
 };
 
-const claudeSnapshotSchema = z.object({
+const thresholdSnapshotSchema = z.object({
   ...baseShape,
-  status: z.literal("claude"),
+  status: z.literal("threshold"),
   // 自定义模型首轮里 Paseo 可能只报告 used、还没报告窗口大小；transcript 恢复路径也没有原始 used
   usage: nullableUsageSchema,
   // statusline 口径：input_tokens + cache_creation_input_tokens + cache_read_input_tokens
   used: z.number().nonnegative(),
-  // transcript 不可用或与 Paseo usage 不一致时，used 退化为包含输出的原始值
+  // transcript 不可用或与 Paseo usage 不一致时，used 退化为包含输出的原始值；
+  // DSH 的 contextPressure 本身就是压缩判定口径，恒为 false
   includesOutput: z.boolean(),
   threshold: thresholdSchema,
   // 允许为负：超过压缩阈值时保留真实差额
@@ -73,7 +98,7 @@ const unavailableSnapshotSchema = z.object({
 });
 
 export const headroomSnapshotSchema = z.discriminatedUnion("status", [
-  claudeSnapshotSchema,
+  thresholdSnapshotSchema,
   rawSnapshotSchema,
   noUsageSnapshotSchema,
   unavailableSnapshotSchema,

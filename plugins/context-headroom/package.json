@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.1.0",
   "description": "Paseo 插件：在 composer 显示当前 agent 的上下文余量",
+  "scripts": {
+    "test": "tsc -p tsconfig.test.json && node --test test/*.test.mjs"
+  },
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",

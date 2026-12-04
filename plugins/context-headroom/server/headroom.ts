@@ -7,6 +7,7 @@ import {
   type HeadroomSnapshot,
   type ThresholdInfo,
 } from "../shared/headroom";
+import { dshProfileName, readDshProfile, resolveDshThreshold } from "./dsh";
 import { readThresholdSettings, type ThresholdSettings } from "./settings";
 import { readLastAssistantUsage, type TranscriptUsage } from "./transcript";
 
@@ -58,7 +59,7 @@ function requestTokens(usage: TranscriptUsage): number {
 function resolveThreshold(
   settings: ThresholdSettings,
   maxTokens: number | null,
-): { threshold: ThresholdInfo } | { error: string } {
+): { threshold: Extract<ThresholdInfo, { kind: "claude" }> } | { error: string } {
   const autoWindow = settings.autoWindow?.value ?? maxTokens;
   if (autoWindow === null) {
     return {
@@ -71,6 +72,7 @@ function resolveThreshold(
   if (value <= 0) return { error: "压缩阈值计算结果为 0" };
   return {
     threshold: {
+      kind: "claude",
       value,
       autoWindow,
       autoSource: settings.autoWindow ? "settings" : "window",
@@ -79,6 +81,25 @@ function resolveThreshold(
       pctSource: settings.pct ? "settings" : "default",
       pctFile: settings.pct?.file ?? null,
     },
+  };
+}
+
+function thresholdSnapshot(
+  base: SnapshotBase,
+  usage: UsageFields,
+  used: number,
+  includesOutput: boolean,
+  threshold: ThresholdInfo,
+): HeadroomSnapshot {
+  return {
+    ...base,
+    status: "threshold",
+    usage,
+    used,
+    includesOutput,
+    threshold,
+    remaining: threshold.value - used,
+    usedPct: (used * 100) / threshold.value,
   };
 }
 
@@ -97,21 +118,48 @@ async function buildClaudeSnapshot(
   }
   const resolved = resolveThreshold(settings, usage.contextWindowMaxTokens);
   if ("error" in resolved) return unavailable(base, usage, resolved.error);
-  return {
-    ...base,
-    status: "claude",
-    usage,
+  return thresholdSnapshot(base, usage, used, includesOutput, resolved.threshold);
+}
+
+async function buildDshSnapshot(
+  base: SnapshotBase,
+  provider: string,
+  model: string | null,
+  usage: UsageFields,
+  used: number,
+): Promise<HeadroomSnapshot> {
+  let profile;
+  try {
+    profile = await readDshProfile(provider, model);
+  } catch (error) {
+    return unavailable(base, usage, errorMessage(error));
+  }
+  if (!profile) return unavailable(base, usage, "未知的 DSH provider");
+
+  const window = usage.contextWindowMaxTokens ?? profile.model?.contextWindow ?? null;
+  if (window === null) {
+    return unavailable(base, usage, "Paseo 未报告 context window，DSH 配置里也没有 contextWindow");
+  }
+  const resolved = resolveDshThreshold(
+    profile,
+    window,
+    usage.contextWindowMaxTokens === null ? "profile" : "paseo",
+  );
+  if ("error" in resolved) return unavailable(base, usage, resolved.error);
+
+  return thresholdSnapshot(
+    base,
+    { ...usage, contextWindowMaxTokens: window },
     used,
-    includesOutput,
-    threshold: resolved.threshold,
-    remaining: resolved.threshold.value - used,
-    usedPct: (used * 100) / resolved.threshold.value,
-  };
+    false,
+    resolved.threshold,
+  );
 }
 
 /**
  * 计算一个 agent 的上下文余量快照。
- * Claude provider 的 used 与 ~/.claude/statusline-command.sh 精确一致；其他 provider 只展示原始窗口。
+ * Claude provider 的 used 与 ~/.claude/statusline-command.sh 精确一致；DSH 按 compaction-basic
+ * 的阈值计算；其他 provider 只展示原始窗口。
  */
 export async function buildSnapshot(agent: PaseoAgent): Promise<HeadroomSnapshot> {
   const base = {
@@ -121,6 +169,7 @@ export async function buildSnapshot(agent: PaseoAgent): Promise<HeadroomSnapshot
     observedAt: new Date().toISOString(),
   };
   const claudeProvider = isClaudeProvider(agent.provider);
+  const dshProvider = dshProfileName(agent.provider) !== null;
   const transcriptUsage = claudeProvider
     ? await readLastAssistantUsage(agent.persistence?.sessionId)
     : null;
@@ -158,6 +207,16 @@ export async function buildSnapshot(agent: PaseoAgent): Promise<HeadroomSnapshot
     contextWindowMaxTokens: maxTokens,
     outputTokens,
   };
+
+  if (dshProvider) {
+    return buildDshSnapshot(
+      base,
+      agent.provider,
+      agent.runtimeInfo?.model ?? agent.model ?? null,
+      usage,
+      usedRaw,
+    );
+  }
 
   if (!claudeProvider) {
     if (maxTokens === null) {

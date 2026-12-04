@@ -10,6 +10,7 @@ export default tseslint.config(
       // client-bridge 的 helper 和两个插件测试用到的模块由 TypeScript 生成，不按源码检查
       "plugins/client-bridge/bin/client-helper.cjs",
       "plugins/client-bridge/test/.build/",
+      "plugins/context-headroom/test/.build/",
       "plugins/ssh-agent-bridge/test/.build/",
       "plugins/ssh-agent-bridge/test/.cross/",
     ],

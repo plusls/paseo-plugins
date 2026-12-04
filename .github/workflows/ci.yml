@@ -24,6 +24,8 @@ jobs:
         run: pnpm --filter client-bridge test
       - name: Test ssh-agent-bridge
         run: pnpm --filter ssh-agent-bridge test
+      - name: Test context-headroom
+        run: pnpm --filter context-headroom test
       - name: Check built helper is committed
         run: |
           git ls-files --error-unmatch -- plugins/client-bridge/bin/client-helper.cjs
