@@ -18,7 +18,7 @@ Paseo 的 agent usage 通过订阅推送，插件在 daemon 端计算快照：
 - Paseo 重启或 agent 卸载后 `lastUsage` 会丢失，此时从 transcript 恢复 used；恢复需要 settings 里设置自动压缩窗口，transcript 也读不到时显示无数据
 - 压缩阈值按 `floor(min(auto, contextWindowMaxTokens) * pct / 100)` 计算，`auto` 和 `pct` 来自 Claude settings，缺省时分别用 context window 和 95
 - Paseo 还没报告 context window 时（自定义模型首轮），如果设置了自动压缩窗口就按它计算阈值，popover 把窗口标为未知、剩余量标为上界
-- DSH provider 的 used 取 Paseo 的 `contextWindowUsedTokens`（DSH 的 `contextPressure`），阈值按 `floor(min(window * ratio, window - output - headroom))` 计算；`ratio`、`headroom` 和模型 `maxTokens` 从 `~/.dsh/profiles/<profile>/cordis.patch.yml` 读取，缺省时用 DSH 默认值
+- DSH provider 的 used 取 Paseo 的 `contextWindowUsedTokens`（DSH 的 `contextPressure`），阈值按 `floor(min(window * ratio, window - output - headroom))` 计算；`ratio`、`headroom` 和模型 `maxTokens` 从 `~/.dsh/profiles/<profile>/cordis.patch.yml` 读取，缺省时 `ratio`/`headroom` 用 DSH 默认值，DeepSeek 输出预留用适配器默认 256000，pi-ai 只认显式配置的 `maxTokens`
 - 其他 provider 只展示 Paseo 原始窗口的 used / max，压缩阈值标注为未知
 
 ## 使用前提
@@ -34,6 +34,6 @@ Paseo 的 agent usage 通过订阅推送，插件在 daemon 端计算快照：
 - settings 文件损坏或值非法时，popover 显示具体错误，不退回一个猜测的阈值
 - 只对 Claude Code 和 DSH provider 计算压缩阈值，Codex 等其他 provider 不猜
 - DSH 配置里出现 `!!js`、flow style 或插件不认识的 YAML 写法时显示解析错误，不退回猜测值
-- DSH 适配器默认输出预留按 0.2.3 记录：DeepSeek 256000、pi-ai 128000；DSH 改默认值后需要同步
+- DSH 的 DeepSeek 适配器默认输出预留按 0.2.3 记录为 256000；DSH 改默认值后需要同步。pi-ai 的 `defaultMaxTokens` 不作为请求上限
 - 不监听 settings 文件变化，修改后在下一次 agent 更新时生效
 - transcript 读不到时退回 Paseo usage；退回原始值时 popover 会标注已用 token 包含输出

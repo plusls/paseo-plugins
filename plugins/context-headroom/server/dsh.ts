@@ -10,7 +10,6 @@ import type { ThresholdInfo } from "../shared/headroom";
 const DEFAULT_THRESHOLD_RATIO = 0.8;
 const DEFAULT_HEADROOM_TOKENS = 65_536;
 const DEEPSEEK_DEFAULT_MAX_TOKENS = 256_000;
-const PI_AI_DEFAULT_MAX_TOKENS = 128_000;
 
 type YamlScalar = string | number | boolean | null;
 type YamlValue = YamlScalar | YamlValue[] | { [key: string]: YamlValue };
@@ -139,6 +138,21 @@ function splitKeyValue(text: string): [key: string, value: string] | null {
   return null;
 }
 
+function parseKey(text: string): string {
+  if (text.startsWith("'") && text.endsWith("'") && text.length >= 2) {
+    return text.slice(1, -1).replaceAll("''", "'");
+  }
+  if (text.startsWith('"') && text.endsWith('"')) {
+    try {
+      const value: unknown = JSON.parse(text);
+      if (typeof value === "string") return value;
+    } catch {
+      // 引号不合法时保留原键名，后续按未知键忽略，不在这里猜。
+    }
+  }
+  return text;
+}
+
 function parseScalar(text: string, location: string): YamlScalar {
   if (text.startsWith("!!js")) {
     throw new Error(`${location}: 不支持 !!js 表达式`);
@@ -162,15 +176,15 @@ function parseScalar(text: string, location: string): YamlScalar {
   if (text === "false") return false;
   if (text === "null" || text === "~" || text === "") return null;
   if (/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return Number(text);
-  if (text.startsWith("[") || text.startsWith("{")) {
-    throw new Error(`${location}: 不支持 flow style`);
-  }
+  // flow style 只可能出现在与阈值无关的字段里；保留原文，避免因为
+  // 一个 defaultInput: [text, image] 就让整个 profile 不可用。
   return text;
 }
 
 /**
  * 只解析 DSH patch 用到的 YAML 子集：缩进 map/list、标量、注释。
- * 不支持的 anchor、flow style 或 !!js 会抛错，由上层展示，不静默猜配置。
+ * 不支持的 anchor 或 !!js 会抛错；flow style 保留为字符串，阈值字段
+ * 需要时再按类型校验。
  */
 function parseYamlDocument(text: string, label: string): YamlValue {
   const lines: YamlLine[] = [];
@@ -227,7 +241,7 @@ function parseYamlDocument(text: string, label: string): YamlValue {
       }
       index += 1;
       const item: YamlRecord = {};
-      item[pair[0]] =
+      item[parseKey(pair[0])] =
         pair[1] === "" ? parseChild(indent + 2) : parseScalar(pair[1], locationOf(line));
       parseMapEntries(item, indent + 2);
       items.push(item);
@@ -246,7 +260,7 @@ function parseYamlDocument(text: string, label: string): YamlValue {
       const pair = splitKeyValue(line.content);
       if (!pair) throw new Error(`${locationOf(line)}: 期望键值对`);
       index += 1;
-      target[pair[0]] =
+      target[parseKey(pair[0])] =
         pair[1] === "" ? parseChild(indent) : parseScalar(pair[1], locationOf(line));
     }
     return target;
@@ -316,8 +330,8 @@ function nonNegativeInteger(value: unknown): number | null {
 
 function readRatio(value: YamlValue | undefined, location: string): number | null {
   if (value === undefined) return null;
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value >= 1) {
-    throw new Error(`${location} 的 thresholdRatio 必须是 0 到 1 之间的数字`);
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 1) {
+    throw new Error(`${location} 的 thresholdRatio 必须在 (0, 1] 之间`);
   }
   return value;
 }
@@ -340,24 +354,29 @@ interface CompactionSettings {
 }
 
 function readCompaction(entries: YamlRecord[], file: string): CompactionSettings {
-  // 同一 id 可能被多个 patch 覆盖，最后一个生效
-  let entry: YamlRecord | undefined;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    if (entries[index].id === "compaction-basic") {
-      entry = entries[index];
-      break;
+  // DSH 的 patch 按顺序覆盖字段；同一个 id 的后续 patch 只改自己提供的键。
+  // config 是整体替换，不是深合并，所以这里也用整体替换。
+  let found = false;
+  let enabled = true;
+  let config: YamlRecord = {};
+  for (const entry of entries) {
+    if (entry.id !== "compaction-basic") continue;
+    found = true;
+    if (entry.disabled !== undefined) {
+      if (typeof entry.disabled !== "boolean") {
+        throw new Error(`${file} 的 compaction-basic.disabled 必须是布尔值`);
+      }
+      enabled = !entry.disabled;
+    }
+    if (entry.config !== undefined) {
+      if (!isYamlRecord(entry.config)) {
+        throw new Error(`${file} 的 compaction-basic.config 必须是对象`);
+      }
+      config = entry.config;
     }
   }
-  if (!entry) {
+  if (!found) {
     return { enabled: true, auto: true, ratio: null, headroomTokens: null, policies: [] };
-  }
-
-  if (entry.disabled !== undefined && typeof entry.disabled !== "boolean") {
-    throw new Error(`${file} 的 compaction-basic.disabled 必须是布尔值`);
-  }
-  const config = isYamlRecord(entry.config) ? entry.config : {};
-  if (entry.config !== undefined && !isYamlRecord(entry.config)) {
-    throw new Error(`${file} 的 compaction-basic.config 必须是对象`);
   }
 
   const auto = config.auto;
@@ -395,7 +414,7 @@ function readCompaction(entries: YamlRecord[], file: string): CompactionSettings
   }
 
   return {
-    enabled: entry.disabled !== true,
+    enabled,
     auto: auto !== false,
     ratio: readRatio(config.thresholdRatio, `${file} compaction-basic`),
     headroomTokens: readHeadroom(config.headroomTokens, `${file} compaction-basic`),
@@ -405,75 +424,171 @@ function readCompaction(entries: YamlRecord[], file: string): CompactionSettings
 
 function parseModelRoute(model: string | null): { provider: string; model: string } | null {
   if (model === null) return null;
+  // ACP 把完整路由编码成 JSON 二元组，例如 ["deepseek-official","deepseek-flash"]；
+  // native provider 直接用 provider/model。
+  if (model.startsWith("[")) {
+    try {
+      const value: unknown = JSON.parse(model);
+      if (
+        Array.isArray(value) &&
+        value.length === 2 &&
+        typeof value[0] === "string" &&
+        value[0] !== "" &&
+        typeof value[1] === "string" &&
+        value[1] !== ""
+      ) {
+        return { provider: value[0], model: value[1] };
+      }
+    } catch {
+      // 不是合法 JSON 时继续按 provider/model 处理。
+    }
+  }
   const slash = model.indexOf("/");
   if (slash <= 0 || slash === model.length - 1) return null;
   return { provider: model.slice(0, slash), model: model.slice(slash + 1) };
 }
 
-function adapterDefaultMaxTokens(entry: YamlRecord): number | null {
-  const name = typeof entry.name === "string" ? entry.name : "";
-  if (name.includes("dsh-llm-deepseek")) return DEEPSEEK_DEFAULT_MAX_TOKENS;
-  if (name.includes("dsh-llm-pi-ai")) return PI_AI_DEFAULT_MAX_TOKENS;
-  return null;
-}
+type LlmAdapter = "deepseek" | "pi-ai" | "unknown";
 
 interface LlmMatch {
   entry: YamlRecord;
   config: YamlRecord;
   model: YamlRecord | null;
   providerConfig: YamlRecord | null;
+  adapter: LlmAdapter;
+}
+
+function llmAdapter(entry: YamlRecord): LlmAdapter {
+  const name = typeof entry.name === "string" ? entry.name : "";
+  const id = typeof entry.id === "string" ? entry.id : "";
+  if (name.includes("dsh-llm-deepseek") || id === "llm-deepseek") return "deepseek";
+  if (name.includes("dsh-llm-pi-ai") || id === "llm-pi-ai") return "pi-ai";
+  return "unknown";
+}
+
+function matchModel(models: YamlValue | undefined, modelId: string): YamlRecord | null {
+  if (!Array.isArray(models)) return null;
+  return (
+    models.find(
+      (candidate): candidate is YamlRecord =>
+        isYamlRecord(candidate) && candidate.id === modelId,
+    ) ?? null
+  );
 }
 
 function findLlmModel(
   entries: YamlRecord[],
   route: { provider: string; model: string } | null,
 ): LlmMatch | null {
-  if (route === null) return null;
-  const candidates: LlmMatch[] = [];
-
-  for (const entry of entries) {
-    const name = typeof entry.name === "string" ? entry.name : "";
+  const llmEntries = entries.filter((entry) => {
     const id = typeof entry.id === "string" ? entry.id : "";
-    if (!name.includes("@deepseek-ai/dsh-llm-") && !id.startsWith("llm-")) continue;
+    const name = typeof entry.name === "string" ? entry.name : "";
+    return id.startsWith("llm-") || name.includes("@deepseek-ai/dsh-llm-");
+  });
+
+  if (route === null) {
+    if (llmEntries.length !== 1) return null;
+    const only = llmEntries[0];
+    if (!isYamlRecord(only.config)) return null;
+    return {
+      entry: only,
+      config: only.config,
+      model: null,
+      providerConfig: null,
+      adapter: llmAdapter(only),
+    };
+  }
+
+  const candidates: LlmMatch[] = [];
+  let deepseekFallback: LlmMatch | null = null;
+  let piAiRouteFallback: LlmMatch | null = null;
+
+  for (const entry of llmEntries) {
     if (!isYamlRecord(entry.config)) continue;
     const config = entry.config;
+    const adapter = llmAdapter(entry);
 
-    if (Array.isArray(config.models)) {
-      const model = config.models.find(
-        (candidate): candidate is YamlRecord =>
-          isYamlRecord(candidate) && candidate.id === route.model,
-      );
-      if (model) candidates.push({ entry, config, model, providerConfig: null });
+    const model = matchModel(config.models, route.model);
+    if (model) {
+      const match = { entry, config, model, providerConfig: null, adapter };
+      if (adapter === "deepseek" && route.provider.startsWith("deepseek")) return match;
+      candidates.push(match);
+    }
+    if (
+      deepseekFallback === null &&
+      adapter === "deepseek" &&
+      route.provider.startsWith("deepseek")
+    ) {
+      deepseekFallback = {
+        entry,
+        config,
+        model: null,
+        providerConfig: null,
+        adapter,
+      };
     }
 
     if (isYamlRecord(config.providers)) {
       for (const [provider, providerValue] of Object.entries(config.providers)) {
         if (!isYamlRecord(providerValue)) continue;
-        if (!Array.isArray(providerValue.models)) continue;
-        const model = providerValue.models.find(
-          (candidate): candidate is YamlRecord =>
-            isYamlRecord(candidate) && candidate.id === route.model,
-        );
-        if (model) {
-          candidates.push({ entry, config, model, providerConfig: providerValue });
-          if (provider === route.provider) return candidates[candidates.length - 1];
+        const hasModels =
+          Array.isArray(providerValue.models) && providerValue.models.length > 0;
+        let providerModel = hasModels
+          ? matchModel(providerValue.models, route.model)
+          : null;
+        // modelOverrides 只在没有 models 列表时生效，且 maxTokens 才是请求默认值。
+        if (!hasModels && isYamlRecord(providerValue.modelOverrides)) {
+          const override = providerValue.modelOverrides[route.model];
+          if (isYamlRecord(override)) providerModel = override;
+        }
+        if (providerModel) {
+          const match = {
+            entry,
+            config,
+            model: providerModel,
+            providerConfig: providerValue,
+            adapter,
+          };
+          if (provider === route.provider) return match;
+          candidates.push(match);
+        }
+        if (provider === route.provider && piAiRouteFallback === null) {
+          piAiRouteFallback = {
+            entry,
+            config,
+            model: null,
+            providerConfig: providerValue,
+            adapter,
+          };
         }
       }
     }
   }
 
-  if (candidates.length > 0) return candidates[0];
+  if (candidates.length > 0) {
+    if (route.provider.startsWith("deepseek")) {
+      const deepseek = candidates.find((candidate) => candidate.adapter === "deepseek");
+      if (deepseek) return deepseek;
+      if (deepseekFallback) return deepseekFallback;
+    }
+    const piAi = candidates.find((candidate) => candidate.adapter === "pi-ai");
+    if (piAi) return piAi;
+    return candidates[0];
+  }
+  if (deepseekFallback) return deepseekFallback;
+  if (piAiRouteFallback) return piAiRouteFallback;
 
   // 模型不在 catalog 里时，DSH 仍会使用适配器的连接级默认值。
-  const llmEntries = entries.filter((entry) => {
-    const id = typeof entry.id === "string" ? entry.id : "";
-    const name = typeof entry.name === "string" ? entry.name : "";
-    return isYamlRecord(entry.config) && (id.startsWith("llm-") || name.includes("@deepseek-ai/dsh-llm-"));
-  });
   if (llmEntries.length !== 1) return null;
   const only = llmEntries[0];
   if (!isYamlRecord(only.config)) return null;
-  return { entry: only, config: only.config, model: null, providerConfig: null };
+  return {
+    entry: only,
+    config: only.config,
+    model: null,
+    providerConfig: null,
+    adapter: llmAdapter(only),
+  };
 }
 
 function readModelSettings(
@@ -507,23 +622,26 @@ function readModelSettings(
     throw new Error(`${file} 模型 contextWindow 必须是正整数`);
   }
 
+  // pi-ai 的 defaultMaxTokens 只用于补齐模型容量，不会成为请求上限；
+  // 只有 models[].maxTokens 或 modelOverrides[].maxTokens 才是部署配置。
   const configuredOutput =
-    match.model?.maxTokens ??
-    match.providerConfig?.maxTokens ??
-    match.providerConfig?.defaultMaxTokens ??
-    match.config.maxTokens ??
-    match.config.defaultMaxTokens;
+    match.adapter === "pi-ai"
+      ? match.model?.maxTokens
+      : match.adapter === "deepseek"
+        ? match.model?.maxTokens ??
+          match.config.maxTokens ??
+          match.config.defaultMaxTokens
+        : match.model?.maxTokens;
   if (configuredOutput !== undefined) {
     const outputTokens = positiveInteger(configuredOutput);
     if (outputTokens === null) throw new Error(`${file} 模型 maxTokens 必须是正整数`);
     return { contextWindow, outputTokens, outputSource: "settings", outputFile: file };
   }
 
-  const adapterDefault = adapterDefaultMaxTokens(match.entry);
-  if (adapterDefault !== null) {
+  if (match.adapter === "deepseek") {
     return {
       contextWindow,
-      outputTokens: adapterDefault,
+      outputTokens: DEEPSEEK_DEFAULT_MAX_TOKENS,
       outputSource: "adapter-default",
       outputFile: null,
     };

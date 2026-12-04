@@ -37,20 +37,41 @@ function formatInteger(value: number): string {
   return `${sign}${digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}`;
 }
 
-function formatCompact(value: number): string {
+type Rounding = "nearest" | "up" | "down";
+
+function roundValue(value: number, unit: number, rounding: Rounding): number {
+  const scaled = value / unit;
+  const rounded =
+    rounding === "up"
+      ? Math.ceil(scaled)
+      : rounding === "down"
+        ? Math.floor(scaled)
+        : Math.round(scaled);
+  return rounded * unit;
+}
+
+function formatCompact(value: number, rounding: Rounding = "nearest"): string {
   const abs = Math.abs(value);
   const sign = value < 0 ? "-" : "";
   if (abs >= 999_500) {
-    return `${sign}${(abs / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+    const rounded = roundValue(abs, 100_000, rounding);
+    return `${sign}${(rounded / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
   }
   if (abs >= 1_000) {
-    return `${sign}${Math.round(abs / 1_000)}k`;
+    return `${sign}${roundValue(abs, 1_000, rounding) / 1_000}k`;
   }
-  return `${sign}${Math.round(abs)}`;
+  return `${sign}${roundValue(abs, 1, rounding)}`;
 }
 
-function formatPercent(value: number): string {
-  return `${value.toFixed(1)}%`;
+function formatPercent(value: number, rounding: Rounding = "nearest"): string {
+  const scaled = value * 10;
+  const rounded =
+    rounding === "up"
+      ? Math.ceil(scaled)
+      : rounding === "down"
+        ? Math.floor(scaled)
+        : Math.round(scaled);
+  return `${(rounded / 10).toFixed(1)}%`;
 }
 
 function formatPercentValue(value: number): string {
@@ -72,13 +93,16 @@ function pillLabel(snapshot: HeadroomSnapshot): string {
       // Claude 窗口未知或 DSH 输出预留未知时，阈值可能偏高，剩余量只是上界
       const upperBound = isUpperBound(snapshot);
       if (snapshot.remaining < 0) {
-        return upperBound
-          ? `超过 ≥${formatCompact(-snapshot.remaining)}`
-          : `超过 ${formatCompact(-snapshot.remaining)}`;
+        const over = formatCompact(
+          -snapshot.remaining,
+          upperBound ? "down" : "nearest",
+        );
+        return upperBound ? `超过 ≥${over}` : `超过 ${over}`;
       }
-      const remaining = formatCompact(snapshot.remaining);
+      const remaining = formatCompact(snapshot.remaining, upperBound ? "up" : "nearest");
       const value = upperBound ? `≤${remaining}` : remaining;
-      return `${Math.round(snapshot.usedPct)}% · ${value}`;
+      const percent = upperBound ? Math.floor(snapshot.usedPct) : Math.round(snapshot.usedPct);
+      return `${percent}% · ${value}`;
     }
     case "raw":
       return `${formatCompact(snapshot.usage.contextWindowUsedTokens)} / ${formatCompact(
@@ -97,6 +121,7 @@ function pillTitle(snapshot: HeadroomSnapshot): string {
     case "threshold": {
       const notes: string[] = [];
       const upperBound = isUpperBound(snapshot);
+      const percent = formatPercent(snapshot.usedPct, upperBound ? "down" : "nearest");
       if (
         snapshot.threshold.kind === "claude" &&
         snapshot.usage.contextWindowMaxTokens === null
@@ -111,11 +136,11 @@ function pillTitle(snapshot: HeadroomSnapshot): string {
       }
       const note = notes.length === 0 ? "" : `；${notes.join("；")}`;
       if (snapshot.remaining < 0) {
-        return `上下文余量：已用 ${formatPercent(snapshot.usedPct)}，已超过压缩阈值 ${upperBound ? "至少 " : ""}${formatInteger(
+        return `上下文余量：已用 ${percent}，已超过压缩阈值 ${upperBound ? "至少 " : ""}${formatInteger(
           -snapshot.remaining,
         )} tokens${note}`;
       }
-      return `上下文余量：已用 ${formatPercent(snapshot.usedPct)}，剩余 ${formatInteger(
+      return `上下文余量：已用 ${percent}，剩余 ${formatInteger(
         snapshot.remaining,
       )} tokens${note}`;
     }
@@ -577,7 +602,9 @@ function AgentHeadroomPopover({
         <Text style={styles.amount}>
           {formatInteger(snapshot.used)} / {formatInteger(threshold.value)}
         </Text>
-        <Text style={styles.detail}>{formatPercent(snapshot.usedPct)}</Text>
+        <Text style={styles.detail}>
+          {formatPercent(snapshot.usedPct, upperBound ? "down" : "nearest")}
+        </Text>
       </View>
       <Meter percent={snapshot.usedPct} width={meterWidth} theme={theme} />
       {snapshot.remaining < 0 ? (
@@ -606,16 +633,16 @@ function AgentHeadroomPopover({
         <>
           {windowTokens === null ? (
             <Text style={styles.detail}>
-              阈值 {formatInteger(threshold.value)} = 自动压缩窗口{" "}
+              阈值 {formatInteger(threshold.value)} = floor(自动压缩窗口{" "}
               {formatInteger(threshold.autoWindow)} ×{" "}
-              {formatPercentValue(threshold.pct)}%
+              {formatPercentValue(threshold.pct)}%)
             </Text>
           ) : (
             <Text style={styles.detail}>
-              阈值 {formatInteger(threshold.value)} = min(
+              阈值 {formatInteger(threshold.value)} = floor(min(
               {formatInteger(threshold.autoWindow)},{" "}
               {formatInteger(windowTokens)}) ×{" "}
-              {formatPercentValue(threshold.pct)}%
+              {formatPercentValue(threshold.pct)}%)
             </Text>
           )}
           <Text style={styles.detail}>窗口来源：{autoSourceLabel(threshold)}</Text>
@@ -624,12 +651,12 @@ function AgentHeadroomPopover({
       ) : (
         <>
           <Text style={styles.detail}>
-            阈值 {formatInteger(threshold.value)} = min(
+            阈值 {formatInteger(threshold.value)} = floor(min(
             {formatInteger(threshold.contextWindow)} ×{" "}
             {formatPercentValue(threshold.ratio * 100)}%,{" "}
             {formatInteger(threshold.contextWindow)} -{" "}
             {formatInteger(threshold.outputTokens)} -{" "}
-            {formatInteger(threshold.headroomTokens)})
+            {formatInteger(threshold.headroomTokens)}))
           </Text>
           <Text style={styles.detail}>
             压缩比例：{dshRatioSourceLabel(threshold)}

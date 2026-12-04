@@ -49,13 +49,13 @@ Claude 阈值设置按 user -> project -> local 顺序读取：
 DSH provider（native `deepseek-harness-native` 和 ACP `dsh`）的 used 直接取 Paseo 的 `contextWindowUsedTokens`，也就是 DSH 的 `contextPressure`，不做 transcript 校验。压缩阈值按 DSH `compaction-basic` 的公式计算：
 
 ```text
-ratio     = compaction-basic.thresholdRatio，未配置时用 0.8
+ratio     = compaction-basic.thresholdRatio，范围 (0, 1]，未配置时用 0.8
 headroom  = compaction-basic.headroomTokens，未配置时用 65536
-output    = 当前路由模型的 maxTokens；DSH 适配器默认 DeepSeek 为 256000，pi-ai 为 128000
+output    = 当前路由模型的请求上限：DeepSeek 适配器默认 256000；pi-ai 只认 profile 显式配置的 maxTokens
 threshold = floor(min(contextWindowMaxTokens * ratio, contextWindowMaxTokens - output - headroom))
 ```
 
-`contextWindowMaxTokens` 缺失时，插件从 DSH profile 的模型 `contextWindow` 读取，并在 popover 标注来源。`thresholdRatio`、`headroomTokens` 和模型的 `maxTokens` 优先从 profile 读取；没有显式配置时用 DSH 默认值，并在 popover 标注「DSH 默认」或「DSH 适配器默认」。如果连输出预留也确定不了，插件按 0 计算，并把阈值和剩余量标成上界。
+`contextWindowMaxTokens` 缺失时，插件从 DSH profile 的模型 `contextWindow` 读取，并在 popover 标注来源。`thresholdRatio`、`headroomTokens` 和模型的 `maxTokens` 优先从 profile 读取；没有显式配置时，`thresholdRatio` 和 `headroomTokens` 用 DSH 默认值，DeepSeek 的输出预留用适配器默认 256000，pi-ai 的输出预留按 0 计算。popover 会标注「DSH 默认」「DSH 适配器默认」或上界。
 
 DSH 配置从以下文件读取：
 
@@ -126,9 +126,9 @@ paseo plugin logs context-headroom
 ## 限制
 
 - 只对 Claude Code 和 DSH provider 计算压缩阈值；Codex 等其他 provider 的阈值逻辑未知，插件不猜
-- DSH 只读 profile 的 `cordis.patch.yml`。配置里出现 `!!js`、flow style 或插件不认识的 YAML 写法时，popover 显示解析错误，不退回猜测值
-- DSH 的适配器默认值按 DSH 0.2.3 的实现记录：DeepSeek 256000、pi-ai 128000。DSH 改默认值后需要同步插件
-- DSH 的 `modelPolicies` 只按 `provider/model` 精确匹配；匹配不到时用全局配置
+- DSH 只读 profile 的 `cordis.patch.yml`，解析缩进 map/list、引号键和简单标量；`!!js` 会显示解析错误。flow style 保留为字符串，阈值字段本身写成 flow style 时会报类型错误，不影响其他字段
+- DSH 的 DeepSeek 适配器默认输出预留按 0.2.3 记录为 256000；DSH 改默认值后需要同步插件。pi-ai 的 `defaultMaxTokens` 只用于补齐模型容量，不作为请求上限，插件不会拿它当输出预留
+- DSH 的 `modelPolicies` 按 `provider/model` 精确匹配；ACP 的 JSON 模型 ID 会先解码，匹配不到时用全局配置
 - Paseo 在自定义模型的首轮结束前可能不报告 context window；此时和 transcript 恢复路径都需要 settings 里的 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 才能计算阈值，并且窗口未知时阈值可能高于按模型窗口截断的值
 - 不读 Paseo 的 `--settings` 内联 JSON
 - 不监听 settings 文件变化；文件修改后在下一次 agent 更新时生效
