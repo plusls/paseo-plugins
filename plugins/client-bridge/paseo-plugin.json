@@ -1,6 +1,6 @@
 {
   "id": "client-bridge",
   "requirements": {
-    "paseo": ">=0.18.0"
+    "paseo": ">=0.19.0"
   }
 }

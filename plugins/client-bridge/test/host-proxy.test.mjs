@@ -22,14 +22,7 @@ const RELAY_CONNECTION = {
 const RELAY_ACTIVE = { type: "relay", endpoint: RELAY_ENDPOINT, display: "relay" };
 
 function relayTarget(serverId) {
-  return {
-    type: "relay",
-    serverId,
-    relayEndpoint: RELAY_ENDPOINT,
-    useTls: true,
-    daemonPublicKeyB64: "PUBLIC_KEY",
-    minimumSecurityMode: "protected",
-  };
+  return `relay://${RELAY_ENDPOINT}/${serverId}?key=PUBLIC_KEY&ssl=true&security=protected`;
 }
 
 function classify(overrides = {}) {
@@ -43,10 +36,10 @@ function classify(overrides = {}) {
   });
 }
 
-test("按连接类型生成 target，可选字段照原值带上", () => {
+test("按连接类型序列化 target，可选项按 Paseo 的规则处理", () => {
   assert.deepEqual(classify(), { kind: "remote", target: relayTarget(SERVER_ID) });
 
-  // 没有的可选字段不补默认值。
+  // 没有写 useTls 时，443 端口的 relay 默认启用 TLS；其余可选参数不补。
   assert.deepEqual(
     classify({
       connections: [
@@ -57,12 +50,7 @@ test("按连接类型生成 target，可选字段照原值带上", () => {
     }),
     {
       kind: "remote",
-      target: {
-        type: "relay",
-        serverId: SERVER_ID,
-        relayEndpoint: "plain.example:443",
-        daemonPublicKeyB64: "K",
-      },
+      target: `relay://plain.example:443/${SERVER_ID}?key=K&ssl=true`,
     },
   );
 
@@ -80,7 +68,7 @@ test("按连接类型生成 target，可选字段照原值带上", () => {
     }),
     {
       kind: "remote",
-      target: { type: "directTcp", endpoint: "192.168.1.20:6767", useTls: false },
+      target: "tcp://192.168.1.20:6767",
     },
   );
 
@@ -94,8 +82,67 @@ test("按连接类型生成 target，可选字段照原值带上", () => {
     }),
     {
       kind: "remote",
-      target: { type: "remoteSsh", host: "build.example", sshPort: 2222, daemonPort: 6767 },
+      // daemonPort 等于默认的 6767 时不写进 URI。
+      target: "ssh://build.example:2222",
     },
+  );
+});
+
+test("target 的 URI 编码与 Paseo 的序列化保持一致", () => {
+  const targetFor = (connection) =>
+    classify({
+      connections: [connection],
+      activeConnection: { type: connection.type, endpoint: "", display: "" },
+      activeConnectionId: connection.id,
+    }).target;
+
+  assert.equal(
+    targetFor({ id: "tcp", type: "directTcp", endpoint: "[2001:db8::1]:6767", useTls: true }),
+    "tcp://[2001:db8::1]:6767?ssl=true",
+  );
+  assert.equal(
+    targetFor({
+      id: "ssh",
+      type: "remoteSsh",
+      host: "deploy@build.example",
+      sshPort: 2222,
+      daemonPort: 7000,
+    }),
+    "ssh://deploy@build.example:2222?daemonPort=7000",
+  );
+  // sshPort 没配置时不写端口，交给 ssh 用默认端口。
+  assert.equal(
+    targetFor({ id: "ssh-default", type: "remoteSsh", host: "build.example" }),
+    "ssh://build.example",
+  );
+  // 非 443 的 relay 在没有 useTls 时不加 ssl。
+  assert.equal(
+    targetFor({
+      id: "relay-plain",
+      type: "relay",
+      relayEndpoint: "relay.example:9000",
+      daemonPublicKeyB64: "K",
+    }),
+    `relay://relay.example:9000/${SERVER_ID}?key=K`,
+  );
+  // Base64 公钥里的 +、/、= 必须转义，否则桌面端解析查询参数时 + 会变成空格。
+  assert.equal(
+    targetFor({
+      id: "relay-key",
+      type: "relay",
+      relayEndpoint: "relay.example:9000",
+      daemonPublicKeyB64: "a+/b=",
+    }),
+    `relay://relay.example:9000/${SERVER_ID}?key=a%2B%2Fb%3D`,
+  );
+  // directTcp 的 endpoint 必须是 host:port，缺端口时拼不出 target，按等待处理。
+  assert.equal(
+    classify({
+      connections: [{ id: "tcp-bad", type: "directTcp", endpoint: "example.com" }],
+      activeConnection: { type: "directTcp", endpoint: "example.com", display: "" },
+      activeConnectionId: "tcp-bad",
+    }).kind,
+    "waiting",
   );
 });
 
@@ -159,7 +206,7 @@ test("形似 loopback 的远程 endpoint 不当作本机", () => {
         activeConnection: { type: "directTcp", endpoint, display: endpoint },
         activeConnectionId: "conn-tcp",
       }),
-      { kind: "remote", target: { type: "directTcp", endpoint } },
+      { kind: "remote", target: `tcp://${endpoint}` },
       `endpoint ${endpoint} 应按远程 host 处理`,
     );
   }
@@ -203,12 +250,7 @@ test("按 activeConnectionId 或 endpoint 找到当前活跃连接", () => {
       daemonPublicKeyB64: "BACKUP_KEY",
     },
   ];
-  const backupTarget = {
-    type: "relay",
-    serverId: SERVER_ID,
-    relayEndpoint: "backup.example:443",
-    daemonPublicKeyB64: "BACKUP_KEY",
-  };
+  const backupTarget = `relay://backup.example:443/${SERVER_ID}?key=BACKUP_KEY&ssl=true`;
 
   assert.deepEqual(classify({ connections, activeConnectionId: "conn-relay-backup" }), {
     kind: "remote",
@@ -281,12 +323,7 @@ const BACKUP_CONNECTION = {
 const BACKUP_ACTIVE = { type: "relay", endpoint: BACKUP_CONNECTION.relayEndpoint, display: "relay" };
 
 function backupTarget(serverId) {
-  return {
-    type: "relay",
-    serverId,
-    relayEndpoint: BACKUP_CONNECTION.relayEndpoint,
-    daemonPublicKeyB64: BACKUP_CONNECTION.daemonPublicKeyB64,
-  };
+  return `relay://${BACKUP_CONNECTION.relayEndpoint}/${serverId}?key=${BACKUP_CONNECTION.daemonPublicKeyB64}&ssl=true`;
 }
 
 function relayHost(serverId) {

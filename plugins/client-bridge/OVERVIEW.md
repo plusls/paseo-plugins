@@ -22,7 +22,7 @@ helper 不随插件自动启动，需要用户执行一键脚本。Windows 上 `
 
 ## 使用前提
 
-- Paseo 0.18.0 或更高版本
+- Paseo 0.19.0 或更高版本
 - 桌面客户端所在机器能找到 Paseo 或 Node，用来运行 helper
 - 自定义 `PASEO_HOME` 时，桌面应用和 helper 必须使用同一个值
 - daemon 与桌面客户端必须能互通；同机或 WSL2 mirrored 等 localhost 互通环境直接连接，远程 host 的 host 代理由插件自动启动，自动启动不可用时需要手动打开一次内置浏览器
@@ -37,4 +37,4 @@ helper 只监听 `127.0.0.1`，校验 Bearer token、`Host` 和 `Origin`，只�
 - daemon 与桌面客户端必须能互通；helper 经桌面端为该 host 维护的本地 SOCKS5 回连 daemon，这个代理由插件自动启动，自动启动失败时需要手动打开一次内置浏览器
 - 同一 daemon 可以注册多个 helper；同一台机器的多个窗口用同一个 helperId 订阅，只算一个 client，tunnel 请求交给最后订阅的窗口，它断开后由还在线的窗口接替；不带 clientId 的请求交给按最后交互选出的活跃 client，没有交互记录时交给最后订阅的 client，带 clientId 的请求只交给对应 helper
 - 本插件只提供通道原语，不包含具体适配。ssh-agent 适配见 ssh-agent-bridge；Playwright 和 VS Code 适配不在本轮范围内
-- 依赖 Paseo 桌面客户端的私有桥命令 `desktop_daemon_status`、`read_file_base64`、`browser.getHostProxyStatus`、`browser.ensureHostProxy`、`browser.releaseHostProxy`，以及 renderer 里挂在 `globalThis.__paseoHostRuntimeStore` 上的 host runtime store；Paseo 升级后需要复核，host 代理自动启动失效时退回手动入口
+- 依赖 Paseo 桌面客户端的私有桥命令 `desktop_daemon_status`、`read_file_base64`、`browser.getHostProxyStatus`、`browser.ensureHostProxy`、`browser.releaseHostProxy`，renderer 里挂在 `globalThis.__paseoHostRuntimeStore` 上的 host runtime store，以及 0.19.0 起的 host 连接 URI 形式的 target；Paseo 升级后需要复核，host 代理自动启动失效时退回手动入口

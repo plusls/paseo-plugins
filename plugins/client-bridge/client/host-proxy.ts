@@ -7,8 +7,12 @@
  * paseoDesktop.browser.ensureHostProxy。插件 bundle 由桌面端在主世界用 eval 执行，和 app 共享同一个
  * globalThis，因此读得到。
  *
- * classifyHostProxyRouting 和 extractHostProxyTarget 移植自 Paseo 的
- * packages/app/src/desktop/browser/proxy/internal/classify.ts，Paseo 改判定规则时要同步。
+ * classifyHostProxyRouting 参考 Paseo 0.19.0 的
+ * packages/app/src/desktop/browser/proxy/internal/classify.ts，但只覆盖单跳连接；
+ * extractHostProxyTarget 和几个序列化函数移植自 packages/app/src/types/host-connection.ts
+ * 与 packages/protocol/src 下的 daemon-endpoints.ts、ssh-transport.ts、host-target.ts。
+ * 0.19.0 起单跳连接的 target 不再是 { type: "relay" | "remoteSsh" | "directTcp", ... } 对象，
+ * 改成 host 连接 URI 字符串，桌面端按同一套规则解析；Paseo 改判定规则或 URI 格式时要同步。
  *
  * 这些都是内部结构而非稳定的插件 API。Paseo 改动后 maintainHostProxy 会返回 unsupported 或
  * waiting，插件只是不再自动启动，面板仍有手动打开内置浏览器的入口。
@@ -16,18 +20,11 @@
 
 type JsonRecord = Record<string, unknown>;
 
-/** 交给桌面端 ensureHostProxy 的连接参数，字段与 Paseo 的 DesktopBrowserProxyTarget 一致。 */
-export type HostProxyTarget =
-  | { type: "directTcp"; endpoint: string; useTls?: boolean }
-  | { type: "remoteSsh"; host: string; sshPort?: number; daemonPort?: number }
-  | {
-      type: "relay";
-      serverId: string;
-      relayEndpoint: string;
-      useTls?: boolean;
-      daemonPublicKeyB64: string;
-      minimumSecurityMode?: "protected";
-    };
+/**
+ * 交给桌面端 ensureHostProxy 的 target。Paseo 里这个类型叫 HostTransportSpec，0.19.0 起
+ * 单跳连接是 host 连接 URI 字符串；这里只生成字符串，多跳路由的 { via, serverId } 不支持。
+ */
+export type HostProxyTarget = string;
 
 /** 对本机 host 当前连接的路由判定，含义与 Paseo 的 HostBrowserRouting 一致。 */
 export type HostProxyRouting =
@@ -156,7 +153,104 @@ function findActiveConnection(
   );
 }
 
-/** 和 Paseo 的 extractBrowserProxyTarget 一致；loopback directTcp 和 routed 等类型返回 null。 */
+// 以下序列化函数移植自 Paseo 0.19.0 的 packages/protocol/src/daemon-endpoints.ts、
+// ssh-transport.ts 和 host-target.ts。桌面端按同一套规则解析 target，格式必须逐字一致：
+// Paseo 用 target 字符串判断连接是否变化，多拼或少拼一个默认参数都会让两边反复换线路。
+
+const DEFAULT_SSH_DAEMON_PORT = 6767;
+
+interface HostPortParts {
+  host: string;
+  port: number;
+  isIpv6: boolean;
+}
+
+function validatePort(value: number, label: string): number {
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new Error(`${label} must be between 1 and 65535`);
+  }
+  return value;
+}
+
+/** 解析 host:port，规则与 Paseo 的 parseHostPort 一致。 */
+function parseHostPort(input: string): HostPortParts {
+  const trimmed = input.trim();
+  if (!trimmed) throw new Error("Host is required");
+  if (trimmed.startsWith("[")) {
+    const match = trimmed.match(/^\[([^\]]+)\]:(\d{1,5})$/);
+    if (!match) throw new Error("Invalid host:port");
+    const host = match[1].trim();
+    if (!host) throw new Error("Host is required");
+    return { host, port: validatePort(Number(match[2]), "Invalid host:port"), isIpv6: true };
+  }
+  const match = trimmed.match(/^(.+):(\d{1,5})$/);
+  if (!match) throw new Error("Invalid host:port");
+  const host = match[1].trim();
+  if (!host) throw new Error("Host is required");
+  return { host, port: validatePort(Number(match[2]), "Invalid host:port"), isIpv6: false };
+}
+
+function serializeConnectionUri(parts: HostPortParts & { useTls: boolean }): string {
+  const hostPart = parts.isIpv6 ? `[${parts.host}]` : parts.host;
+  const url = new URL(`tcp://${hostPart}:${parts.port}`);
+  if (parts.useTls) url.searchParams.set("ssl", "true");
+  return url.toString();
+}
+
+function validateSshHost(host: string): string {
+  const normalized = host.trim();
+  if (!normalized) throw new Error("SSH host is required");
+  if (/\s/u.test(normalized) || normalized.startsWith("-")) {
+    throw new Error("SSH host is invalid");
+  }
+  return normalized;
+}
+
+function serializeSshTransportUri(input: {
+  host: string;
+  sshPort?: number;
+  daemonPort?: number;
+}): string {
+  const host = validateSshHost(input.host);
+  const at = host.lastIndexOf("@");
+  const user = at >= 0 ? host.slice(0, at) : "";
+  const hostname = (at >= 0 ? host.slice(at + 1) : host).replace(/^\[(.*)\]$/u, "$1");
+  const sshPort =
+    input.sshPort === undefined ? "" : `:${validatePort(input.sshPort, "SSH port")}`;
+  const daemonPort =
+    input.daemonPort === undefined
+      ? DEFAULT_SSH_DAEMON_PORT
+      : validatePort(input.daemonPort, "Daemon port");
+  // 默认 daemon 端口不写进 URI，和 Paseo 的 serializeSshTransportUri 保持一致。
+  const daemonOption = daemonPort === DEFAULT_SSH_DAEMON_PORT ? "" : `?daemonPort=${daemonPort}`;
+  const hostPart = hostname.includes(":") ? `[${hostname}]` : hostname;
+  return `ssh://${user ? `${encodeURIComponent(user)}@` : ""}${hostPart}${sshPort}${daemonOption}`;
+}
+
+/** 443 端口的 relay 默认启用 TLS，规则与 Paseo 的 shouldUseTlsForDefaultHostedRelay 一致。 */
+function shouldUseTlsForDefaultHostedRelay(endpoint: string): boolean {
+  try {
+    return parseHostPort(endpoint).port === 443;
+  } catch {
+    return false;
+  }
+}
+
+function serializeRelayConnectionUri(input: {
+  serverId: string;
+  relayEndpoint: string;
+  useTls: boolean;
+  daemonPublicKeyB64: string;
+  minimumSecurityMode?: "protected";
+}): string {
+  const url = new URL(`relay://${input.relayEndpoint}/${encodeURIComponent(input.serverId)}`);
+  url.searchParams.set("key", input.daemonPublicKeyB64);
+  if (input.useTls) url.searchParams.set("ssl", "true");
+  if (input.minimumSecurityMode) url.searchParams.set("security", input.minimumSecurityMode);
+  return url.toString();
+}
+
+/** 和 Paseo 的 extractBrowserProxyTarget 一致：把连接序列化成 host 连接 URI，拼不出来时返回 null。 */
 export function extractHostProxyTarget(
   serverId: string,
   connection: JsonRecord,
@@ -166,37 +260,49 @@ export function extractHostProxyTarget(
       if (isLocalConnection(connection)) return null;
       const endpoint = readNonEmptyString(connection.endpoint);
       if (endpoint === null) return null;
-      return {
-        type: "directTcp",
-        endpoint,
-        ...(typeof connection.useTls === "boolean" ? { useTls: connection.useTls } : {}),
-      };
+      try {
+        return serializeConnectionUri({
+          ...parseHostPort(endpoint),
+          useTls: connection.useTls === true,
+        });
+      } catch {
+        return null;
+      }
     }
     case "remoteSsh": {
       const host = readNonEmptyString(connection.host);
       if (host === null) return null;
-      return {
-        type: "remoteSsh",
-        host,
-        ...(typeof connection.sshPort === "number" ? { sshPort: connection.sshPort } : {}),
-        ...(typeof connection.daemonPort === "number" ? { daemonPort: connection.daemonPort } : {}),
-      };
+      try {
+        return serializeSshTransportUri({
+          host,
+          ...(typeof connection.sshPort === "number" ? { sshPort: connection.sshPort } : {}),
+          ...(typeof connection.daemonPort === "number" ? { daemonPort: connection.daemonPort } : {}),
+        });
+      } catch {
+        return null;
+      }
     }
     case "relay": {
       // relayEndpoint 和 daemonPublicKeyB64 缺一不可：没有公钥就没法验证 relay 对端是目标 daemon。
       const relayEndpoint = readNonEmptyString(connection.relayEndpoint);
       const daemonPublicKeyB64 = readNonEmptyString(connection.daemonPublicKeyB64);
       if (relayEndpoint === null || daemonPublicKeyB64 === null) return null;
-      return {
-        type: "relay",
-        serverId,
-        relayEndpoint,
-        ...(typeof connection.useTls === "boolean" ? { useTls: connection.useTls } : {}),
-        daemonPublicKeyB64,
-        ...(connection.minimumSecurityMode === "protected"
-          ? { minimumSecurityMode: "protected" as const }
-          : {}),
-      };
+      try {
+        return serializeRelayConnectionUri({
+          serverId,
+          relayEndpoint,
+          useTls:
+            typeof connection.useTls === "boolean"
+              ? connection.useTls
+              : shouldUseTlsForDefaultHostedRelay(relayEndpoint),
+          daemonPublicKeyB64,
+          ...(connection.minimumSecurityMode === "protected"
+            ? { minimumSecurityMode: "protected" as const }
+            : {}),
+        });
+      } catch {
+        return null;
+      }
     }
     default:
       return null;
@@ -204,8 +310,9 @@ export function extractHostProxyTarget(
 }
 
 /**
- * 判定这个 host 该不该有 host 代理、以及用哪个连接启动它。规则逐条对应 Paseo 的
- * classifyHostBrowserRouting：先看活跃连接是否本机，再看连接状态，最后取活跃连接的 target。
+ * 判定这个 host 该不该有 host 代理、以及用哪个连接启动它。规则参考 Paseo 的
+ * classifyHostBrowserRouting，但只覆盖单跳连接：先看活跃连接是否本机，再看连接状态，
+ * 最后取活跃连接的 target；多跳路由返回 unsupported。
  */
 export function classifyHostProxyRouting(input: HostProxyClassifyInput): HostProxyRouting {
   const { serverId, connections, activeConnection, activeConnectionId, connectionStatus } = input;
@@ -227,7 +334,7 @@ export function classifyHostProxyRouting(input: HostProxyClassifyInput): HostPro
     return { kind: "waiting", message: "host 未在线，上线后会自动启动 host 代理" };
   }
   // Paseo 在这里还要求 daemon 声明 features.networkTunnel（v0.18.0 起才有），否则不启动代理。
-  // 插件要求 daemon 和桌面端都是 0.18.0 以上才加载，这个条件恒成立，所以不检查。
+  // 插件要求 daemon 和桌面端都是 0.19.0 以上才加载，这个条件恒成立，所以不检查。
 
   const matched = findActiveConnection(connections, activeConnectionId, activeConnection);
   const target = matched ? extractHostProxyTarget(serverId, matched) : null;
@@ -301,7 +408,7 @@ export interface HostProxyCheckOptions {
 /** 上一轮对这个 host 的观察。 */
 interface HostProxyObservation {
   connectionStatus: string;
-  /** 最近一次远程判定拼出的 target 的序列化，还没见过远程 target 时为 null。 */
+  /** 最近一次远程判定拼出的 target，还没见过远程 target 时为 null。 */
   targetKey: string | null;
   /** 本插件实例是否已经成功调用过 ensureHostProxy，也就是桌面端条目里的 target 是否来自本实例。 */
   synced: boolean;
@@ -360,8 +467,8 @@ export async function maintainHostProxy(
     connectionStatus,
   });
 
-  // target 的字段顺序由 extractHostProxyTarget 固定，序列化后可以直接比较。
-  const targetKey = routing.kind === "remote" ? JSON.stringify(routing.target) : null;
+  // target 是序列化函数稳定生成的字符串，直接比较即可。
+  const targetKey = routing.kind === "remote" ? routing.target : null;
   const previous = observationsByServerId.get(serverId);
   const synced = previous?.synced ?? false;
   // 不是远程 host 的轮次沿用它之前记下的 target：host 离线再上线、或在本机和远程之间切换后又回到同一个远程连接时，

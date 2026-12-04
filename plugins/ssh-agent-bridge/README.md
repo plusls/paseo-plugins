@@ -7,7 +7,7 @@ Paseo 插件：把 daemon 上 agent 的 ssh-agent 请求转发到 Paseo 桌面�
 ## 依赖
 
 - Paseo 0.18.0 或更高版本
-- 已安装 client-bridge，并且桌面客户端所在机器的 helper 正在运行
+- 已安装 client-bridge，并且桌面客户端所在机器的 helper 正在运行。client-bridge 要求 Paseo 0.19.0 以上，因此两个插件一起使用时需要 0.19.0 以上
 - 桌面客户端所在机器能找到 ssh-agent：
   - macOS / Linux：`SSH_AUTH_SOCK` 指向的 socket
   - Windows：`SSH_AUTH_SOCK` 指向的命名管道，未设置时使用 OpenSSH 默认的 `\\.\pipe\openssh-ssh-agent`

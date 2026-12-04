@@ -16,7 +16,7 @@ Paseo 插件集合，使用 pnpm workspace 管理。每个插件仍然独立安�
 
 ## 安装
 
-要求 Paseo 0.17.1 或更高版本，其中 `client-bridge` 和 `ssh-agent-bridge` 需要 0.18.0 或更高版本。以下命令以仓库已推送到 GitHub 为前提。从 monorepo 子目录安装：
+要求 Paseo 0.17.1 或更高版本，其中 `ssh-agent-bridge` 需要 0.18.0 或更高版本，`client-bridge` 需要 0.19.0 或更高版本；`ssh-agent-bridge` 依赖 `client-bridge`，两者一起使用时以 0.19.0 为准。以下命令以仓库已推送到 GitHub 为前提。从 monorepo 子目录安装：
 
 ```bash
 paseo plugin install github:plusls/paseo-plugins:plugins/aio-quota
